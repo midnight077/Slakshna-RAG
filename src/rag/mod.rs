@@ -50,7 +50,14 @@ pub struct Chunk {
     /// E.g. "score_mismatch".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
+    /// The reranker's relevance score, when this node reranked the chunk.
+    /// `score` stays the similarity score, which the checks on peers rely on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_score: Option<f64>,
 }
+
+/// Query flag: the reranker could not be used, so contexts keep the similarity order.
+pub const FLAG_RERANK_FAILED: &str = "rerank_failed";
 
 /// Which indexes a query consults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -77,6 +84,9 @@ pub struct QueryRequest {
     /// Overrides `[rag] retrieval` for this query ("two_round", "flat" or "directory").
     #[serde(default)]
     pub retrieval: Option<Retrieval>,
+    /// Overrides `[rag] rerank` for this query; `false` keeps the similarity order.
+    #[serde(default)]
+    pub rerank: Option<bool>,
 }
 
 /// What a query needs from the mesh to reach other nodes.
@@ -173,6 +183,8 @@ pub struct Timings {
     pub fetch: u64,
     /// Re-embedding peers' chunks.
     pub rescore: u64,
+    /// Scoring the pooled candidates with the reranker (0 when not reranked).
+    pub rerank: u64,
     pub generate: u64,
     pub total: u64,
 }
@@ -184,6 +196,9 @@ pub struct QueryResponse {
     pub contexts: Vec<Chunk>,
     pub peers: Vec<PeerResult>,
     pub timings_ms: Timings,
+    /// The reranker model that ordered `contexts`, or none if they are in
+    /// similarity order (reranking switched off, failed, or nothing to rerank).
+    pub reranker: Option<String>,
     /// Notes about the whole query (e.g. "select_by_centroid_for_directory").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
@@ -204,6 +219,26 @@ pub fn merge_chunks(mut chunks: Vec<Chunk>, final_k: usize) -> Vec<Chunk> {
 
     let mut seen = HashSet::new();
     chunks.retain(|chunk| seen.insert(Sha256::digest(chunk.text.as_bytes())));
+    chunks.truncate(final_k);
+    chunks
+}
+
+/// Order chunks by the reranker's `scores` (one per chunk, in the same order)
+/// and keep the best `final_k`. Ties go to the higher similarity score, then
+/// to the smaller chunk id, so the order is repeatable.
+pub fn apply_rerank(mut chunks: Vec<Chunk>, scores: &[f64], final_k: usize) -> Vec<Chunk> {
+    debug_assert_eq!(chunks.len(), scores.len());
+    for (chunk, score) in chunks.iter_mut().zip(scores) {
+        chunk.rerank_score = Some(*score);
+    }
+    let key = |c: &Chunk| c.rerank_score.unwrap_or(f64::NEG_INFINITY);
+    chunks.sort_by(|a, b| {
+        key(b)
+            .partial_cmp(&key(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
     chunks.truncate(final_k);
     chunks
 }
@@ -396,6 +431,7 @@ impl RagService {
         let top_k = request.top_k.unwrap_or(self.config.top_k);
         let final_k = request.final_k.unwrap_or(self.config.final_k);
         let mode = request.retrieval.unwrap_or(self.config.retrieval);
+        let rerank = request.rerank.unwrap_or(self.config.rerank);
 
         // The local index and every peer are consulted at the same time, so
         // retrieval takes as long as the slowest one, not the sum.
@@ -425,8 +461,38 @@ impl RagService {
         let remote = remote?;
         pooled.extend(remote.chunks);
         let peers = remote.peers;
+        let mut flags = remote.flags.clone();
 
-        let contexts = merge_chunks(pooled, final_k);
+        // Without reranking, the best `final_k` by similarity. With it, the
+        // best `rerank_candidates` by similarity are scored by the reranker,
+        // and the best `final_k` by that score are kept. Either way only
+        // verified text is used, and every score is computed by this node.
+        let rerank_started = Instant::now();
+        let mut reranker = None;
+        let contexts = if rerank {
+            let candidates = merge_chunks(pooled, self.config.rerank_candidates.max(final_k));
+            let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
+            if texts.is_empty() {
+                candidates
+            } else {
+                match self.sidecar.rerank(&request.query, &texts).await {
+                    Ok(scores) => {
+                        reranker = Some(self.config.reranker_model.clone());
+                        apply_rerank(candidates, &scores, final_k)
+                    }
+                    Err(e) => {
+                        warn!("⚠️ Reranking failed; keeping the similarity order: {}", e);
+                        flags.push(FLAG_RERANK_FAILED.to_string());
+                        let mut candidates = candidates;
+                        candidates.truncate(final_k);
+                        candidates
+                    }
+                }
+            }
+        } else {
+            merge_chunks(pooled, final_k)
+        };
+        let rerank_ms = if rerank { rerank_started.elapsed().as_millis() as u64 } else { 0 };
 
         // With nothing retrieved the generator would answer from its own
         // memory, which is exactly what RAG is meant to avoid.
@@ -439,8 +505,9 @@ impl RagService {
         let generate = generate_started.elapsed().as_millis() as u64;
 
         Ok(QueryResponse {
-            flags: remote.flags.clone(),
+            flags,
             retrieval: mode,
+            reranker,
             answer,
             contexts,
             peers,
@@ -450,6 +517,7 @@ impl RagService {
                 select: remote.select_ms,
                 fetch: remote.fetch_ms,
                 rescore: remote.rescore_ms,
+                rerank: rerank_ms,
                 generate,
                 total: started.elapsed().as_millis() as u64,
             },
@@ -511,6 +579,49 @@ mod tests {
         );
         let ids: Vec<_> = merged.iter().map(|c| c.chunk_id.as_str()).collect();
         assert_eq!(ids, vec!["n2#0", "x"]);
+    }
+
+    #[test]
+    fn rerank_orders_by_rerank_score_and_keeps_similarity_scores() {
+        let candidates = vec![chunk("a", "one", 0.9), chunk("b", "two", 0.8), chunk("c", "three", 0.7)];
+        let reranked = apply_rerank(candidates, &[0.1, 5.0, 2.0], 2);
+        let ids: Vec<_> = reranked.iter().map(|c| c.chunk_id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c"]);
+        assert_eq!(reranked[0].rerank_score, Some(5.0));
+        // `score` is still the similarity score, which the checks on peers compare with.
+        assert_eq!(reranked[0].score, 0.8);
+    }
+
+    #[test]
+    fn rerank_ties_go_to_similarity_then_chunk_id() {
+        let candidates = vec![chunk("z", "one", 0.5), chunk("y", "two", 0.9), chunk("x", "three", 0.5)];
+        let reranked = apply_rerank(candidates, &[1.0, 1.0, 1.0], 3);
+        let ids: Vec<_> = reranked.iter().map(|c| c.chunk_id.as_str()).collect();
+        assert_eq!(ids, vec!["y", "x", "z"]);
+    }
+
+    #[test]
+    fn a_query_can_switch_reranking_off() {
+        let request: QueryRequest = serde_json::from_str(r#"{"query": "q", "rerank": false}"#).unwrap();
+        assert_eq!(request.rerank, Some(false));
+        let request: QueryRequest = serde_json::from_str(r#"{"query": "q"}"#).unwrap();
+        assert_eq!(request.rerank, None);
+    }
+
+    #[test]
+    fn reranking_is_on_by_default_and_needs_a_model() {
+        let example = include_str!("../../examples/rag-2node/node1.toml");
+        let config = load_config("rerank-default", example).unwrap();
+        assert!(config.rag.rerank);
+        assert_eq!(config.rag.reranker_model, "cross-encoder/ms-marco-MiniLM-L-6-v2");
+        assert_eq!(config.rag.rerank_candidates, 40);
+
+        let no_model = example.replace("[rag]\n", "[rag]\nreranker_model = \"\"\n");
+        let error = load_config("rerank-no-model", &no_model).unwrap_err().to_string();
+        assert!(error.contains("rag.reranker_model"), "{}", error);
+
+        let off = example.replace("[rag]\n", "[rag]\nreranker_model = \"\"\nrerank = false\n");
+        assert!(!load_config("rerank-off", &off).unwrap().rag.rerank);
     }
 
     #[test]

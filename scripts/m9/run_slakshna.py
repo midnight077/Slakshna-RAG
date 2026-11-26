@@ -26,7 +26,7 @@ from m9_common import context_record, done_keys, load_questions, log, open_appen
 PEER_FIELDS = ["endpoint_id", "status", "chunks", "rtt_ms", "offered_clusters", "selected_clusters",
                "rejected_chunks", "flags", "round1_ms", "round2_ms", "selected_via",
                "bytes_sent", "bytes_received", "error"]
-CONTEXT_FIELDS = ["cluster_id", "verification", "claimed_score", "flags"]
+CONTEXT_FIELDS = ["cluster_id", "verification", "claimed_score", "flags", "rerank_score"]
 
 
 def ask(api, body, timeout):
@@ -46,6 +46,7 @@ def to_record(system, scheme, run, question, response, wall_s, adversaries=()):
     extra = {
         "timings_ms": response.get("timings_ms"),
         "flags": response.get("flags", []),
+        "reranker": response.get("reranker"),
         "peers": peers,
         "bytes": sum((p["bytes_sent"] or 0) + (p["bytes_received"] or 0) for p in peers),
         "peers_contacted": sum(1 for p in peers if (p["bytes_sent"] or 0) > 0),
@@ -62,6 +63,8 @@ def main():
     p.add_argument("--data", required=True, help="dataset folder (questions.jsonl)")
     p.add_argument("--qids", help="JSON list of question ids to ask (default: all)")
     p.add_argument("--retrieval", choices=["flat", "two_round", "directory"], default="two_round")
+    p.add_argument("--no-rerank", action="store_true",
+                   help="ask for the similarity order (\"rerank\": false); default: the node's setting")
     p.add_argument("--scope", choices=["all", "local", "peers"], default="all")
     p.add_argument("--system", help="name in the output (default slakshna_<retrieval>, or slakshna_local)")
     p.add_argument("--scheme", help="shard scheme name in the output (default: nodes.json name)")
@@ -85,7 +88,11 @@ def main():
     else:
         p.error("give --configs or --api")
     system = args.system or ("slakshna_local" if args.scope == "local" else f"slakshna_{args.retrieval}")
+    if not args.system and not args.no_rerank:
+        system += "_rr"
     body_base = {"scope": args.scope, "retrieval": args.retrieval}
+    if args.no_rerank:
+        body_base["rerank"] = False
 
     questions = load_questions(os.path.join(args.data, "questions.jsonl"), args.qids)
     for question in questions[:args.warmup]:

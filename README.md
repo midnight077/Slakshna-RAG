@@ -107,7 +107,10 @@ In every mode the asking node:
 - checks each centroid's and chunk's **Merkle proof** against the peer's signed root (cluster proofs also by their position in the tree, so a peer can't pass one cluster off as another);
 - **re-embeds every peer chunk** and uses its own score, so a peer can't inflate its relevance;
 - drops anything that fails, and records a flag for the peer (`bad_chunk_proof`, `score_mismatch`, `bad_centroid_proof`, `incomplete_directory`, `equivocation`, …);
-- merges verified peer chunks with its own, keeps the top `final_k`, and passes them to the LLM.
+- merges verified peer chunks with its own and keeps the best `rerank_candidates` (40) by similarity;
+- **reranks** them: a cross-encoder in its own sidecar reads the question together with each candidate and scores how well it answers it. The best `final_k` by that score go to the LLM. Only verified text is reranked, and the asking node computes every score itself, so peers can't influence it.
+
+The reranker is on by default. A query can switch it off with `"rerank": false`, which keeps the similarity order. If the reranker fails, the node keeps the similarity order and adds the flag `rerank_failed` to the response.
 
 A peer caught signing two different roots under the same version (**equivocation**) is refused from then on. A peer that is down is marked `skipped_stale` so it doesn't cost a timeout on every question, and comes back at the next successful refresh.
 
@@ -169,7 +172,7 @@ curl localhost:8545/rag/query -H 'content-type: application/json' \
      -d '{"query": "In which town was A. P. J. Abdul Kalam born and raised?"}'
 ```
 
-The answer comes back with the `contexts` it was built from. Each context shows its `node`, `score` and `verification` (`local`, `verified`, `verified_new_root` or `failed_proof`). There is also a `peers` list showing what each peer did (`ok`, `timeout`, `skipped_stale`, `refused`, …, plus any flags and bytes sent), and `timings_ms`.
+The answer comes back with the `contexts` it was built from. Each context shows its `node`, `score` (embedding similarity), `rerank_score` (when reranked) and `verification` (`local`, `verified`, `verified_new_root` or `failed_proof`). `reranker` names the model that ordered the contexts, or is `null` if they are in similarity order. There is also a `peers` list showing what each peer did (`ok`, `timeout`, `skipped_stale`, `refused`, …, plus any flags and bytes sent), and `timings_ms`.
 
 Optional request fields:
 
@@ -179,6 +182,7 @@ Optional request fields:
 | `scope` | `"all"` (default), `"local"` (own index only), `"peers"` (peers only) |
 | `top_k` | chunks taken from each index |
 | `final_k` | chunks kept after merging and given to the LLM |
+| `rerank` | `false` keeps the similarity order; `true` needs `[rag] reranker_model` (default: `[rag] rerank`) |
 
 To run all 15 test questions in `corpus/questions.jsonl` and save the full responses:
 
@@ -224,9 +228,14 @@ The Python side can also run without any Rust node, which is handy for debugging
 
 ```bash
 .venv-rag/bin/python rag_engine.py ingest --data-dir ./data-rag-node1 --path corpus/node1
-.venv-rag/bin/python rag_engine.py serve  --data-dir ./data-rag-node1 --port 8600 --generator none
+.venv-rag/bin/python rag_engine.py serve  --data-dir ./data-rag-node1 --port 8600 --generator none \
+    --reranker-model cross-encoder/ms-marco-MiniLM-L-6-v2
 curl localhost:8600/health
+curl localhost:8600/rerank -H 'content-type: application/json' \
+     -d '{"query": "Where was Kalam born?", "texts": ["He was born in Rameswaram.", "Paris is in France."]}'
 ```
+
+A node started with `spawn_sidecar = false` uses a sidecar started by hand like this. Without `--reranker-model`, that sidecar has no reranker, and the node's queries come back in similarity order with the flag `rerank_failed`. The reranker model is downloaded from Hugging Face the first time a sidecar loads it (about 90 MB for the default, about 440 MB for MedCPT).
 
 ## 7. Configuration
 
@@ -245,6 +254,9 @@ A RAG node is an ordinary SLAKSHNA config with `[training] enabled = false` and 
 | `n_clusters` | `0` (= √chunks) | k-means topics per node, at most 64 |
 | `centroids_per_peer`, `max_clusters`, `min_centroid_score` | `3`, `5`, `0.2` | Round-1 cluster selection |
 | `chunks_per_cluster` | `3` | Round-2 chunks per chosen cluster |
+| `rerank` | `true` | Rerank pooled chunks before keeping `final_k`; a query can override it |
+| `reranker_model` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Cross-encoder the sidecar loads; `""` loads none (then `rerank` must be `false`). The M9 configs use `ncbi/MedCPT-Cross-Encoder` |
+| `rerank_candidates` | `40` | Best pooled chunks (by similarity) the reranker scores. It can only choose among these, so `top_k` and the round-2 settings must bring in more than `final_k` chunks |
 | `directory` | `false` | Serve own centroids and keep peers' directory (enables `directory` mode). It reveals this node's topic map to allowed peers |
 | `peer_timeout_ms`, `select_timeout_ms` | `5000`, `2000` | Per-peer timeouts for chunks / for `hello` and round 1 |
 | `root_refresh_secs`, `peer_stale_secs` | `60`, `180` | Background root refresh; when a silent peer is skipped |
@@ -273,7 +285,7 @@ cargo test --release
 # Directory scale test: 1000 peers x 13 centroids, prints timings
 cargo test --release directory_scale -- --ignored --nocapture
 
-# Python sidecar: store, Merkle tree, HTTP routes
+# Python sidecar: store, Merkle tree, HTTP routes (including /rerank, with a fake reranker)
 .venv-rag/bin/python -m unittest tests/test_rag_store.py tests/test_rag_merkle.py tests/test_rag_server.py
 ```
 
@@ -313,9 +325,9 @@ Files added or changed for RAG:
 
 ```
 rag_engine.py              sidecar entry point: `ingest` and `serve`
-rag/                       loaders, chunking, embedder, FAISS store, k-means, Merkle tree, HTTP server, Ollama generator
+rag/                       loaders, chunking, embedder, FAISS store, k-means, Merkle tree, HTTP server, Ollama generator, cross-encoder reranker
 requirements-rag.txt       sidecar dependencies
-src/rag/mod.rs             RagService: query pipeline, merging, own signed root
+src/rag/mod.rs             RagService: query pipeline, merging, reranking, own signed root
 src/rag/sidecar.rs         starts the sidecar and talks to it over local HTTP
 src/rag/protocol.rs        the /slakshna/rag/2 peer protocol (both sides)
 src/rag/retrieval.rs       two_round / flat / directory pipelines and every check on peer data

@@ -318,6 +318,17 @@ pub struct RagConfig {
     /// In directory mode, ask peers without a fresh directory entry with round 1.
     #[serde(default = "default_true")]
     pub directory_fallback: bool,
+    /// Rerank the pooled chunks with a cross-encoder before keeping the best
+    /// `final_k`. This is the default for queries; a query may override it.
+    #[serde(default = "default_true")]
+    pub rerank: bool,
+    /// Cross-encoder the sidecar loads for reranking. Empty = none is loaded,
+    /// and then `rerank` must be false.
+    #[serde(default = "default_reranker_model")]
+    pub reranker_model: String,
+    /// How many of the best pooled chunks (by similarity) the reranker scores.
+    #[serde(default = "default_rerank_candidates")]
+    pub rerank_candidates: usize,
 }
 
 fn default_sidecar_port() -> u16 { 8600 }
@@ -337,6 +348,8 @@ fn default_max_clusters() -> usize { 5 }
 fn default_min_centroid_score() -> f64 { 0.2 }
 fn default_chunks_per_cluster() -> usize { 3 }
 fn default_score_tolerance() -> f64 { 0.01 }
+fn default_reranker_model() -> String { "cross-encoder/ms-marco-MiniLM-L-6-v2".to_string() }
+fn default_rerank_candidates() -> usize { 40 }
 
 impl Default for RagConfig {
     fn default() -> Self {
@@ -371,6 +384,9 @@ impl Default for RagConfig {
             adversary: Adversary::None,
             directory: false,
             directory_fallback: true,
+            rerank: true,
+            reranker_model: default_reranker_model(),
+            rerank_candidates: default_rerank_candidates(),
         }
     }
 }
@@ -432,6 +448,12 @@ impl Config {
         }
         if rag.retrieval == Retrieval::Directory && !rag.directory {
             return Err("rag.retrieval = \"directory\" needs rag.directory = true".into());
+        }
+        if rag.rerank && rag.reranker_model.trim().is_empty() {
+            return Err("rag.rerank = true needs rag.reranker_model (or set rag.rerank = false)".into());
+        }
+        if rag.rerank_candidates == 0 {
+            return Err("rag.rerank_candidates must be positive".into());
         }
         Ok(config)
     }

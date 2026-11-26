@@ -19,7 +19,7 @@ api_port = 8555             # Status pages: http://<this machine>:8555/status
 ws_port = 8547
 # Empty is fine on one local network. If the nodes cannot find each other, put the
 # other node's EndpointId and address here:  peers = ["<EndpointId>@<ip>:<p2p_port>"]
-peers = []
+peers = ["716b71c2de776ec9728fde9d841620fd8ed00ae5a4b95a76624c09106c64c495@192.168.52.74:9000"]
 
 [rag]
 enabled = true

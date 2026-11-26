@@ -32,6 +32,15 @@ class NoGenerator:
         return ""
 
 
+class FakeReranker:
+    """Scores a text by how many of the query's words it contains."""
+    model_name = "fake-reranker"
+
+    def score(self, query, texts):
+        words = query.lower().split()
+        return [float(sum(text.lower().split().count(w) for w in words)) for text in texts]
+
+
 class SidecarRouteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -130,6 +139,22 @@ class SidecarRouteTests(unittest.TestCase):
                   status=409)
         again = self.post("/ingest", {"documents": [{"id": "new.txt", "text": "mars mars dust storm"}]})
         self.assertEqual((again["added_chunks"], again["root_version"]), (0, result["root_version"]))
+
+    def test_rerank_without_a_reranker_is_refused(self):
+        self.post("/rerank", {"query": "moon", "texts": ["moon"]}, status=409)
+        self.assertIsNone(self.client.get("/health").json()["reranker_model"])
+
+    def test_rerank_scores_texts_in_input_order(self):
+        client = TestClient(create_app(self.store, NoGenerator(), FakeReranker()))
+        self.assertEqual(client.get("/health").json()["reranker_model"], "fake-reranker")
+        response = client.post("/rerank", json={"query": "moon dust",
+                                                "texts": ["sun", "moon dust moon", "dust"]})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["scores"], [0.0, 3.0, 1.0])
+        self.assertEqual(result["model"], "fake-reranker")
+        empty = client.post("/rerank", json={"query": "moon", "texts": []}).json()
+        self.assertEqual(empty["scores"], [])
 
 
 if __name__ == "__main__":

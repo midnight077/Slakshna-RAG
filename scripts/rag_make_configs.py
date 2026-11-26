@@ -73,6 +73,9 @@ def node_config(args, i, peers, allowed):
             "peer_timeout_ms": args.peer_timeout_ms,
             "max_message_bytes": args.max_message_bytes,
             "directory": True,
+            "rerank": not args.no_rerank,
+            "reranker_model": args.reranker_model,
+            "rerank_candidates": args.rerank_candidates,
             "adversary": args.adversary if i == args.adversary_node else "none",
         },
         "discovery": {"mdns": False, "dht": False, "dns": False, "relay": False},
@@ -110,6 +113,12 @@ def main():
     p.add_argument("--select-timeout-ms", type=int, default=5000)
     p.add_argument("--peer-timeout-ms", type=int, default=15000)
     p.add_argument("--max-message-bytes", type=int, default=4 * 1024 * 1024)
+    p.add_argument("--reranker-model", default="ncbi/MedCPT-Cross-Encoder",
+                   help="cross-encoder each node's sidecar loads for reranking")
+    p.add_argument("--rerank-candidates", type=int, default=40,
+                   help="best pooled chunks (by similarity) the reranker scores")
+    p.add_argument("--no-rerank", action="store_true",
+                   help="queries keep the similarity order unless they ask for \"rerank\": true")
     p.add_argument("--adversary", default="none", choices=ADVERSARIES)
     p.add_argument("--adversary-node", type=int, default=-1, help="index of the misbehaving node")
     args = p.parse_args()

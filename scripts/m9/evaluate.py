@@ -12,7 +12,7 @@ and writes to --out:
                    questions, overlap with Flower's contexts, contexts per shard,
                    bytes, peers contacted, verification labels
     latency.csv    per contexts file, over all runs: median / p95 / mean wall
-                   time, and Slakshna's select / fetch / rescore medians
+                   time, and Slakshna's select / fetch / rescore / rerank medians
     accuracy.csv   per prediction file: accuracy over all questions and over
                    answered ones (Flower's definition), with 95% bootstrap intervals
     paired.csv     same scheme and model, pairs of systems on the same questions:
@@ -167,7 +167,7 @@ def latency_rows(files, raw):
                "runs": len({r["run"] for r in rows}), "rows": len(rows),
                "median_s": percentile(wall, 50), "p95_s": percentile(wall, 95), "mean_s": float(np.mean(wall))}
         timings = [r["extra"]["timings_ms"] for r in rows if r["extra"].get("timings_ms")]
-        for part in ("select", "fetch", "rescore", "local_retrieve"):
+        for part in ("select", "fetch", "rescore", "rerank", "local_retrieve"):
             row[f"{part}_ms_median"] = percentile([t[part] for t in timings if part in t], 50)
         out.append(row)
     return out

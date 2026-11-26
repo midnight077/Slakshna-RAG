@@ -274,6 +274,13 @@ async fn rag_query(
             "retrieval \"directory\" needs [rag] directory = true on this node".to_string(),
         );
     }
+    if request.rerank == Some(true) && rag.config.reranker_model.trim().is_empty() {
+        return rag_error(
+            StatusCode::BAD_REQUEST,
+            "reranker_disabled",
+            "\"rerank\": true needs [rag] reranker_model on this node".to_string(),
+        );
+    }
     let link = state.network.read().await.rag_link().await;
     match rag.query(request, link).await {
         Ok(response) => Json(response).into_response(),
@@ -317,7 +324,9 @@ async fn rag_status(AxumState(state): AxumState<SharedState>) -> impl IntoRespon
             "registry": rag.registry_status(&target_ids),
             "directory": rag.directory_status(),
             "top_k": rag.config.top_k,
-            "final_k": rag.config.final_k
+            "final_k": rag.config.final_k,
+            "rerank": rag.config.rerank,
+            "rerank_candidates": rag.config.rerank_candidates
         })).into_response(),
         Err(e) => rag_error(StatusCode::BAD_GATEWAY, "rag_failed", e.to_string()),
     }

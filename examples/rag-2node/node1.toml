@@ -19,7 +19,7 @@ api_port = 8545             # Status pages: http://<this machine>:8545/status
 ws_port = 8546
 # Empty is fine on one local network. If the nodes cannot find each other, put the
 # other node's EndpointId and address here:  peers = ["<EndpointId>@<ip>:<p2p_port>"]
-peers = []
+peers = ["313823248f8db7f0eb045da53dbb5e938caa077ae475cae8baaab3e253245652@192.168.3.143:9001"]
 
 [rag]
 enabled = true
@@ -32,9 +32,9 @@ directory = true            # Serve and use the centroid directory, so "director
 
 [discovery]
 mdns = true                 # Find other nodes on the same local network automatically
-dht = false                 # Internet-wide lookup; not needed on one local network
-dns = false
-relay = false
+dht = true                 # Internet-wide lookup; not needed on one local network
+dns = true
+relay = true
 
 [logging]
 level = "info"

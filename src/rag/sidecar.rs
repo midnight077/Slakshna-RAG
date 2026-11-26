@@ -15,6 +15,8 @@ const RETRIEVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Generation runs a language model on CPU and can take most of a minute.
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(600);
 const INGEST_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Reranking runs a cross-encoder over a few dozen chunks on CPU.
+const RERANK_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Deserialize)]
 pub struct RetrieveResponse {
@@ -153,6 +155,28 @@ impl SidecarClient {
             .collect()
     }
 
+    /// Cross-encoder relevance scores for `texts` against `query`, one per
+    /// text, in the same order; higher is more relevant.
+    pub async fn rerank(&self, query: &str, texts: &[&str]) -> Result<Vec<f64>, BoxError> {
+        #[derive(Deserialize)]
+        struct Reranked {
+            scores: Vec<f64>,
+        }
+        let reranked: Reranked = self.post(
+            "/rerank",
+            &serde_json::json!({ "query": query, "texts": texts }),
+            RERANK_TIMEOUT,
+        ).await?;
+        if reranked.scores.len() != texts.len() {
+            return Err(format!(
+                "sidecar returned {} rerank scores for {} texts",
+                reranked.scores.len(),
+                texts.len()
+            ).into());
+        }
+        Ok(reranked.scores)
+    }
+
     /// This node's unsigned Merkle commitment; the node signs it.
     pub async fn commitment(&self) -> Result<Commitment, BoxError> {
         let response = self
@@ -257,6 +281,7 @@ pub async fn spawn_sidecar(
         .args(["--generator", &rag.generator])
         .args(["--generator-model", &rag.generator_model])
         .args(["--generator-url", &rag.generator_url])
+        .args(["--reranker-model", rag.reranker_model.trim()])
         .arg("--exit-with-parent")
         .current_dir(".")
         .kill_on_drop(true)

@@ -39,6 +39,11 @@ class EmbedRequest(BaseModel):
     texts: List[str]
 
 
+class RerankRequest(BaseModel):
+    query: str
+    texts: List[str]
+
+
 class CentroidsRequest(BaseModel):
     query: str
     n: int = Field(default=3, ge=0)
@@ -51,7 +56,8 @@ class SearchClustersRequest(BaseModel):
     per_cluster: int = Field(default=3, ge=0)
 
 
-def create_app(store, generator):
+def create_app(store, generator, reranker=None):
+    """`reranker` is a `rag.reranker.Reranker`, or None if this sidecar has none."""
     app = FastAPI(title="SLAKSHNA RAG sidecar")
 
     def embed_query(query):
@@ -68,6 +74,7 @@ def create_app(store, generator):
             "num_documents": len(store.documents),
             "generator": generator.name,
             "generator_model": generator.model,
+            "reranker_model": reranker.model_name if reranker else None,
             "commitment": {"root": summary["root"], "version": summary["version"]},
         }
 
@@ -80,6 +87,20 @@ def create_app(store, generator):
     def embed(request: EmbedRequest):
         vectors = store.embedder.embed(request.texts) if request.texts else []
         return {"dim": store.embedder.dim, "vectors": [centroid_bytes(v).hex() for v in vectors]}
+
+    @app.post("/rerank")
+    def rerank(request: RerankRequest):
+        # Scores only; the node sorts. 409, not 404, so the node can tell
+        # "this sidecar was started without a reranker" from a missing route.
+        if reranker is None:
+            raise HTTPException(status_code=409, detail="no reranker loaded; start with --reranker-model")
+        started = time.perf_counter()
+        scores = reranker.score(request.query, request.texts)
+        return {
+            "scores": scores,
+            "model": reranker.model_name,
+            "rerank_ms": round((time.perf_counter() - started) * 1000, 1),
+        }
 
     @app.post("/retrieve")
     def retrieve(request: RetrieveRequest):

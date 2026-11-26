@@ -70,10 +70,16 @@ def cmd_serve(args):
         exit_when_parent_dies()
     store = open_store(args)
     generator = make_generator(args.generator, args.generator_url, args.generator_model)
+    reranker = None
+    if args.reranker_model:
+        from rag.reranker import Reranker
+
+        print(f"Loading reranker {args.reranker_model}...", file=sys.stderr)
+        reranker = Reranker(args.reranker_model)
     print(f"Index holds {store.num_chunks} chunks in {describe_commitment(store)}; "
           f"generator: {generator.name} "
-          f"({generator.model}).", file=sys.stderr)
-    uvicorn.run(create_app(store, generator), host="127.0.0.1", port=args.port, log_level="warning")
+          f"({generator.model}); reranker: {args.reranker_model or 'none'}.", file=sys.stderr)
+    uvicorn.run(create_app(store, generator, reranker), host="127.0.0.1", port=args.port, log_level="warning")
 
 
 def main():
@@ -96,6 +102,9 @@ def main():
     serve.add_argument("--generator", choices=["ollama", "none"], default="ollama")
     serve.add_argument("--generator-model", default="qwen2.5:1.5b")
     serve.add_argument("--generator-url", default="http://127.0.0.1:11434")
+    serve.add_argument("--reranker-model", default="",
+                       help="cross-encoder for POST /rerank, e.g. cross-encoder/ms-marco-MiniLM-L-6-v2; "
+                            "empty = no reranker")
     serve.add_argument("--exit-with-parent", action="store_true",
                        help="stop when the launching process exits (used by the node)")
     serve.set_defaults(func=cmd_serve)
