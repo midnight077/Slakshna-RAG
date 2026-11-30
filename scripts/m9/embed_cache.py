@@ -2,6 +2,9 @@
 the routing simulation and `rag_engine.py ingest --vectors`.
 
     .venv-rag/bin/python scripts/m9/embed_cache.py --data datasets/textbooks --threads 120
+    .venv-rag/bin/python scripts/m9/embed_cache.py --data datasets/tapestry/legal_rag_bench \
+        --corpus datasets/tapestry/legal_rag_bench/corpus/legal_rag_bench.jsonl \
+        --model Qwen/Qwen3-Embedding-0.6B --block 256
 
 Writes <data>/embeddings/<model>/ with vectors.npy (float32, unit rows, in
 corpus.jsonl order), ids.json and meta.json; the format rag/vector_cache.py
@@ -27,6 +30,7 @@ sys.path.insert(0, ROOT)
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data", required=True, help="folder written by prepare_textbooks.py")
+    p.add_argument("--corpus", help="snippet file to embed (default: <data>/corpus.jsonl)")
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--threads", type=int, default=0, help="torch threads (0 = torch's default, all cores)")
     p.add_argument("--batch-size", type=int, default=64)
@@ -37,7 +41,7 @@ def main():
         os.environ["SLAKSHNA_TORCH_THREADS"] = str(args.threads)
     from rag.embedder import Embedder
 
-    corpus = read_jsonl(os.path.join(args.data, "corpus.jsonl"))
+    corpus = read_jsonl(args.corpus or os.path.join(args.data, "corpus.jsonl"))
     out = os.path.join(args.data, "embeddings", model_slug(args.model))
     parts = os.path.join(out, "parts")
     os.makedirs(parts, exist_ok=True)
