@@ -27,7 +27,11 @@ class Embedder:
         if os.environ.get(THREADS_ENV):
             torch.set_num_threads(int(os.environ[THREADS_ENV]))
         self.model_name = model_name
-        self.model = SentenceTransformer(model_name, device="cpu")
+        # Always 32-bit floats. Some models (e.g. Qwen3-Embedding) are stored as
+        # bfloat16, and recent transformers versions load them that way; CPUs
+        # without bfloat16 instructions then run many times slower.
+        self.model = SentenceTransformer(model_name, device="cpu",
+                                         model_kwargs={"torch_dtype": torch.float32})
         if not self.model.max_seq_length or self.model.max_seq_length > MAX_SEQ_LENGTH:
             self.model.max_seq_length = MAX_SEQ_LENGTH
         prompts = getattr(self.model, "prompts", None) or {}
