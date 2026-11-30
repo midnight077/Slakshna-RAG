@@ -4,6 +4,7 @@
 #   uv pip install --python .venv-rag/bin/python --torch-backend cpu -r requirements-rag.txt
 torch
 sentence-transformers
+transformers>=4.51  # Qwen3 rerankers (rag/reranker.py)
 faiss-cpu
 numpy
 pypdf

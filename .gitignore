@@ -35,3 +35,5 @@ CLAUDE.md
 /flower-fedrag-*/
 # The patch_* rule above would hide this source file
 !/scripts/m9/flower/patch_fedrag.py
+/tapestry_monash
+/results/tapestry/

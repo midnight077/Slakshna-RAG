@@ -72,10 +72,10 @@ def cmd_serve(args):
     generator = make_generator(args.generator, args.generator_url, args.generator_model)
     reranker = None
     if args.reranker_model:
-        from rag.reranker import Reranker
+        from rag.reranker import make_reranker
 
         print(f"Loading reranker {args.reranker_model}...", file=sys.stderr)
-        reranker = Reranker(args.reranker_model)
+        reranker = make_reranker(args.reranker_model)
     print(f"Index holds {store.num_chunks} chunks in {describe_commitment(store)}; "
           f"generator: {generator.name} "
           f"({generator.model}); reranker: {args.reranker_model or 'none'}.", file=sys.stderr)
@@ -103,7 +103,8 @@ def main():
     serve.add_argument("--generator-model", default="qwen2.5:1.5b")
     serve.add_argument("--generator-url", default="http://127.0.0.1:11434")
     serve.add_argument("--reranker-model", default="",
-                       help="cross-encoder for POST /rerank, e.g. cross-encoder/ms-marco-MiniLM-L-6-v2; "
+                       help="reranker for POST /rerank: a cross-encoder such as "
+                            "cross-encoder/ms-marco-MiniLM-L-6-v2, or Qwen/Qwen3-Reranker-0.6B; "
                             "empty = no reranker")
     serve.add_argument("--exit-with-parent", action="store_true",
                        help="stop when the launching process exits (used by the node)")

@@ -18,8 +18,9 @@ There is no central server, no shared index and no bootstrap node.
 8. [HTTP API](#8-http-api)
 9. [Tests](#9-tests)
 10. [Comparing with Flower FedRAG](#10-comparing-with-flower-fedrag)
-11. [Repository layout](#11-repository-layout)
-12. [Limits](#12-limits)
+11. [Retrieval test on Legal RAG Bench](#11-retrieval-test-on-legal-rag-bench)
+12. [Repository layout](#12-repository-layout)
+13. [Limits](#13-limits)
 
 ---
 
@@ -255,7 +256,7 @@ A RAG node is an ordinary SLAKSHNA config with `[training] enabled = false` and 
 | `centroids_per_peer`, `max_clusters`, `min_centroid_score` | `3`, `5`, `0.2` | Round-1 cluster selection |
 | `chunks_per_cluster` | `3` | Round-2 chunks per chosen cluster |
 | `rerank` | `true` | Rerank pooled chunks before keeping `final_k`; a query can override it |
-| `reranker_model` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Cross-encoder the sidecar loads; `""` loads none (then `rerank` must be `false`). The M9 configs use `ncbi/MedCPT-Cross-Encoder` |
+| `reranker_model` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker the sidecar loads: a cross-encoder, or a Qwen3 reranker such as `Qwen/Qwen3-Reranker-0.6B`; `""` loads none (then `rerank` must be `false`). The M9 configs use `ncbi/MedCPT-Cross-Encoder` |
 | `rerank_candidates` | `40` | Best pooled chunks (by similarity) the reranker scores. It can only choose among these, so `top_k` and the round-2 settings must bring in more than `final_k` chunks |
 | `directory` | `false` | Serve own centroids and keep peers' directory (enables `directory` mode). It reveals this node's topic map to allowed peers |
 | `peer_timeout_ms`, `select_timeout_ms` | `5000`, `2000` | Per-peer timeouts for chunks / for `hello` and round 1 |
@@ -285,8 +286,10 @@ cargo test --release
 # Directory scale test: 1000 peers x 13 centroids, prints timings
 cargo test --release directory_scale -- --ignored --nocapture
 
-# Python sidecar: store, Merkle tree, HTTP routes (including /rerank, with a fake reranker)
-.venv-rag/bin/python -m unittest tests/test_rag_store.py tests/test_rag_merkle.py tests/test_rag_server.py
+# Python sidecar: store, Merkle tree, HTTP routes (including /rerank, with a fake reranker), Qwen3 prompt and score,
+# Legal RAG Bench conversion and scoring
+.venv-rag/bin/python -m unittest tests/test_rag_store.py tests/test_rag_merkle.py tests/test_rag_server.py \
+        tests/test_rag_reranker.py tests/test_tapestry.py
 ```
 
 `tests/fixtures/merkle_vectors.json` is checked by **both** the Python and the Rust tests, so the two languages can't drift apart on the exact bytes they hash. Regenerate it with `scripts/rag_merkle_vectors.py` only when the format changes on purpose.
@@ -319,13 +322,31 @@ python3 scripts/m9/flower/flower_cluster.py up ...      # then run / down
 
 Run each script with `--help` for its options.
 
-## 11. Repository layout
+## 11. Retrieval test on Legal RAG Bench
+
+`scripts/tapestry/` checks how well **one** node finds the right passage, with and without reranking. The data is [Legal RAG Bench](https://huggingface.co/datasets/isaacus/legal-rag-bench): 4,876 passages of the Victorian *Criminal Charge Book* and 100 questions, each naming the one passage that answers it. The node holds the whole corpus, answers with `"scope": "local"` (its own index only) and writes no answer (`generator = "none"`). It reranks with `Qwen/Qwen3-Reranker-0.6B`, which asks the model whether a passage answers the question and scores logit("yes") − logit("no").
+
+```bash
+python3 scripts/tapestry/prepare_legal_rag_bench.py --out datasets/tapestry/legal_rag_bench
+.venv-rag/bin/python scripts/tapestry/check_models.py        # download the models once, try the reranker
+./target/release/iiitd --config examples/tapestry/legal_rag_bench.toml   # first start builds the index
+python3 scripts/tapestry/ask_questions.py --questions datasets/tapestry/legal_rag_bench/questions.jsonl \
+        --rerank off --out results/tapestry/legal_rag_bench/search_only.jsonl
+python3 scripts/tapestry/ask_questions.py --questions datasets/tapestry/legal_rag_bench/questions.jsonl \
+        --rerank on  --out results/tapestry/legal_rag_bench/search_rerank.jsonl
+python3 scripts/tapestry/score.py --answers datasets/tapestry/legal_rag_bench/answers.jsonl \
+        results/tapestry/legal_rag_bench/search_only.jsonl results/tapestry/legal_rag_bench/search_rerank.jsonl
+```
+
+Search finds the 20 most similar passages; without reranking the first 10 are returned, with it the reranker re-scores all 20 and returns its best 10. `score.py` prints Hit@1/5/10 (the share of questions whose correct passage is first, in the top 5, in the top 10), MRR@10 and the time per question.
+
+## 12. Repository layout
 
 Files added or changed for RAG:
 
 ```
 rag_engine.py              sidecar entry point: `ingest` and `serve`
-rag/                       loaders, chunking, embedder, FAISS store, k-means, Merkle tree, HTTP server, Ollama generator, cross-encoder reranker
+rag/                       loaders, chunking, embedder, FAISS store, k-means, Merkle tree, HTTP server, Ollama generator, rerankers (cross-encoder, Qwen3)
 requirements-rag.txt       sidecar dependencies
 src/rag/mod.rs             RagService: query pipeline, merging, reranking, own signed root
 src/rag/sidecar.rs         starts the sidecar and talks to it over local HTTP
@@ -342,12 +363,14 @@ examples/rag-2node/        two-node RAG configs
 corpus/                    two-node test corpus and 15 questions
 scripts/rag_*.py           corpus builder, config generator, question runner, Merkle test vectors
 scripts/m9/                Slakshna vs Flower FedRAG evaluation
+scripts/tapestry/          one-node retrieval test on Legal RAG Bench
+examples/tapestry/         its node config
 tests/test_rag_*.py        sidecar tests; tests/fixtures/merkle_vectors.json shared with Rust
 ```
 
 The federated-learning side of SLAKSHNA (`ml_engine.py`, `federated_communication/`, the Bhaskera submodule, the epoch loop in `src/main.rs`) is unchanged and still runs when `[training] enabled` is left on. The `main` branch README describes it.
 
-## 12. Limits
+## 13. Limits
 
 The proofs bind a peer to **what it committed**, not to whether that content is true or complete:
 
