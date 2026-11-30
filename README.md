@@ -289,7 +289,7 @@ cargo test --release directory_scale -- --ignored --nocapture
 # Python sidecar: store, Merkle tree, HTTP routes (including /rerank, with a fake reranker), Qwen3 prompt and score,
 # Legal RAG Bench conversion and scoring
 .venv-rag/bin/python -m unittest tests/test_rag_store.py tests/test_rag_merkle.py tests/test_rag_server.py \
-        tests/test_rag_reranker.py tests/test_tapestry.py
+        tests/test_rag_reranker.py tests/test_rag_embedder.py tests/test_tapestry.py
 ```
 
 `tests/fixtures/merkle_vectors.json` is checked by **both** the Python and the Rust tests, so the two languages can't drift apart on the exact bytes they hash. Regenerate it with `scripts/rag_merkle_vectors.py` only when the format changes on purpose.
@@ -339,6 +339,10 @@ python3 scripts/tapestry/score.py --answers datasets/tapestry/legal_rag_bench/an
 ```
 
 Search finds the 20 most similar passages; without reranking the first 10 are returned, with it the reranker re-scores all 20 and returns its best 10. `score.py` prints Hit@1/5/10 (the share of questions whose correct passage is first, in the top 5, in the top 10), MRR@10 and the time per question.
+
+`examples/tapestry/legal_rag_bench_qwen3_embedding.toml` runs the same test with `Qwen/Qwen3-Embedding-0.6B` for search, in its own data directory and on its own ports (API 8655). Embedding the corpus with it takes longer than the node waits at startup, so build the index first with `rag_engine.py ingest` (command at the top of that file); the node then skips the passages already indexed.
+
+Some embedding models (Qwen3-Embedding among them) expect an instruction in front of a question but not in front of a passage, and declare it as their `query` prompt. The sidecar adds it to questions it searches for (`Embedder.embed_queries` in `rag/embedder.py`); models without one, such as bge or MiniLM, are unaffected. Questions a node sends to the sidecar's `/embed` route when querying peers are still embedded like passages, so with such a model the multi-node modes are not yet tuned; one-node (`"scope": "local"`) queries are.
 
 ## 12. Repository layout
 

@@ -1,12 +1,15 @@
-"""Download the embedder and the reranker, and try the reranker on one question.
+"""Download the embedder and the reranker, and try both on one question.
 
     .venv-rag/bin/python scripts/tapestry/check_models.py
+    .venv-rag/bin/python scripts/tapestry/check_models.py --embedding-model Qwen/Qwen3-Embedding-0.6B
 
 Run this once before starting the node: the node gives its sidecar only a few
 minutes to start, which is not enough to download the models as well. It
-prints how long each model took to load, the reranker's scores for one
-question against a right and a wrong passage (the right one should score
-higher), and the time per passage.
+prints how long each model took to load; the embedder's similarity between
+one question and a right and a wrong passage, with the time to embed
+passages and a rough estimate for the 4,876 Legal RAG Bench passages; and
+the reranker's scores for the same pair (the right passage should win both
+times) with its time per passage.
 """
 
 import argparse
@@ -39,8 +42,17 @@ def main():
     print(f"transformers {transformers.__version__}")
 
     started = time.time()
-    Embedder(args.embedding_model)
-    print(f"embedder {args.embedding_model}: loaded in {time.time() - started:.0f} s")
+    embedder = Embedder(args.embedding_model)
+    print(f"embedder {args.embedding_model}: loaded in {time.time() - started:.0f} s "
+          f"(query prompt: {embedder.query_prompt_name or 'none'})")
+    question = embedder.embed_queries([QUESTION])[0]
+    started = time.time()
+    passages = embedder.embed([RIGHT, WRONG] * 16)  # 32 passages
+    seconds = time.time() - started
+    print(f"similarity to the right passage: {float(question @ passages[0]):.3f}")
+    print(f"similarity to the wrong passage: {float(question @ passages[1]):.3f}")
+    print(f"32 short passages embedded in {seconds:.1f} s; Legal RAG Bench passages are about 4x longer, "
+          f"so loading all 4,876 takes very roughly {seconds / 32 * 4876 * 4 / 60:.0f} min")
 
     started = time.time()
     reranker = make_reranker(args.reranker_model)

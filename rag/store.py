@@ -317,7 +317,7 @@ class VectorStore:
                 self._require_committed()
             results = []
             if self.chunks and top_k > 0:
-                vector = self.embedder.embed([query])
+                vector = self.embedder.embed_queries([query])
                 scores, ids = self.index.search(vector, min(top_k, len(self.chunks)))
                 for score, idx in zip(scores[0], ids[0]):
                     if idx < 0:

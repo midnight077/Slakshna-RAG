@@ -37,6 +37,9 @@ class FakeEmbedder:
         vectors = np.asarray(rows, dtype=np.float32)
         return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
+    def embed_queries(self, texts):
+        return self.embed(texts)
+
 
 class ChunkingTests(unittest.TestCase):
     def test_windows_overlap_and_cover_all_words(self):

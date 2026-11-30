@@ -51,7 +51,7 @@ def main():
         # Some snippets repeat another's text exactly; both systems keep such
         # text once when merging, so the reference does too: the top k
         # distinct texts, searched with room to skip repeats.
-        scores, found = index.search(embedder.embed([question["question"]]), 4 * args.k)
+        scores, found = index.search(embedder.embed_queries([question["question"]]), 4 * args.k)
         contexts, seen = [], set()
         for s, i in zip(scores[0], found[0]):
             if i < 0 or text_hash(corpus[i]["content"]) in seen:

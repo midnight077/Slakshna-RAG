@@ -1,0 +1,50 @@
+# Like legal_rag_bench.toml, but search uses Qwen/Qwen3-Embedding-0.6B instead of
+# BAAI/bge-base-en-v1.5. It has its own data_dir (an index is tied to the model
+# that built it) and its own ports, so both nodes can run at the same time.
+#
+# Embedding the corpus with this model takes a while on a CPU, longer than the
+# node waits at startup, so build the index first:
+#   .venv-rag/bin/python rag_engine.py ingest --data-dir ./data-tapestry-legal-rag-bench-qwen3emb \
+#       --embedding-model Qwen/Qwen3-Embedding-0.6B --path datasets/tapestry/legal_rag_bench/corpus
+# then start the node (it finds the passages already in the index and skips them):
+#   ./target/release/iiitd --config examples/tapestry/legal_rag_bench_qwen3_embedding.toml
+
+[federation]
+id = "slakshna-tapestry-legal-rag-bench-qwen3emb"   # Unique, so this node never joins another swarm
+name = "SLAKSHNA Tapestry test"
+
+[training]
+enabled = false
+
+[node]
+id = "tapestry-legal-rag-bench-qwen3emb"
+data_dir = "./data-tapestry-legal-rag-bench-qwen3emb"
+
+[network]
+host = "127.0.0.1"          # The HTTP API is reachable from this machine only
+p2p_port = 9110
+api_port = 8655
+ws_port = 8656
+peers = []
+
+[rag]
+enabled = true
+sidecar_port = 8710
+python = ".venv-rag/bin/python"
+corpus_dir = "datasets/tapestry/legal_rag_bench/corpus"
+embedding_model = "Qwen/Qwen3-Embedding-0.6B"
+generator = "none"          # Retrieval only: return passages, write no answer
+top_k = 20                  # Passages found by search
+final_k = 10                # Passages returned
+rerank = true               # A query can still send "rerank": false
+reranker_model = "Qwen/Qwen3-Reranker-0.6B"
+rerank_candidates = 20      # All 20 found passages are reranked
+
+[discovery]
+mdns = false                # No other nodes are wanted
+dht = false
+dns = false
+relay = false
+
+[logging]
+level = "info"

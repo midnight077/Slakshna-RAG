@@ -61,7 +61,7 @@ def create_app(store, generator, reranker=None):
     app = FastAPI(title="SLAKSHNA RAG sidecar")
 
     def embed_query(query):
-        return store.embedder.embed([query])[0]
+        return store.embedder.embed_queries([query])[0]
 
     @app.get("/health")
     def health():
