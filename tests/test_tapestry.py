@@ -51,14 +51,15 @@ class ScoreTest(unittest.TestCase):
     def test_gold_rank(self):
         self.assertEqual(score.gold_rank(["x", "g", "y"], "g"), 2)
         self.assertIsNone(score.gold_rank(["x", "y"], "g"))
-        self.assertIsNone(score.gold_rank(["x"] * 10 + ["g"], "g"))  # 11th place is beyond the cutoff
+        self.assertEqual(score.gold_rank(["x"] * 10 + ["g"], "g"), 11)
+        self.assertIsNone(score.gold_rank(["x"] * 20 + ["g"], "g"))  # 21st place is beyond the cutoff
 
     def test_metrics_by_hand(self):
-        # Ranks 1, 2, 6 and not found: Hit@1 = 1/4, Hit@5 = 2/4, Hit@10 = 3/4,
-        # MRR = (1 + 1/2 + 1/6 + 0) / 4.
-        m = score.metrics({1: 1, 2: 2, 3: 6, 4: None})
-        self.assertEqual((m["hit@1"], m["hit@5"], m["hit@10"]), (0.25, 0.5, 0.75))
-        self.assertAlmostEqual(m["mrr@10"], (1 + 1 / 2 + 1 / 6) / 4)
+        # Ranks 1, 2, 6, 15 and not found: Hit@1 = 1/5, Hit@5 = 2/5, Hit@10 = 3/5,
+        # Hit@20 = 4/5, MRR@10 = (1 + 1/2 + 1/6 + 0 + 0) / 5 (rank 15 is past 10).
+        m = score.metrics({1: 1, 2: 2, 3: 6, 4: 15, 5: None})
+        self.assertEqual((m["hit@1"], m["hit@5"], m["hit@10"], m["hit@20"]), (0.2, 0.4, 0.6, 0.8))
+        self.assertAlmostEqual(m["mrr@10"], (1 + 1 / 2 + 1 / 6) / 5)
 
     def test_failed_and_missing_questions_count_as_not_found(self):
         answers = {1: "g", 2: "h", 3: "i"}
