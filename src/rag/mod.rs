@@ -477,7 +477,7 @@ impl RagService {
             } else {
                 match self.sidecar.rerank(&request.query, &texts).await {
                     Ok(scores) => {
-                        reranker = Some(self.config.reranker_model.clone());
+                        reranker = Some(self.config.reranker_label());
                         apply_rerank(candidates, &scores, final_k)
                     }
                     Err(e) => {
@@ -622,6 +622,58 @@ mod tests {
 
         let off = example.replace("[rag]\n", "[rag]\nreranker_model = \"\"\nrerank = false\n");
         assert!(!load_config("rerank-off", &off).unwrap().rag.rerank);
+    }
+
+    #[test]
+    fn a_qwen3_reranker_can_take_an_adapter_and_an_instruction() {
+        let example = include_str!("../../examples/rag-2node/node1.toml");
+        let config = load_config("adapter-default", example).unwrap();
+        assert_eq!(config.rag.reranker_adapter, "");
+        assert_eq!(config.rag.reranker_instruction, "");
+        assert_eq!(config.rag.reranker_label(), "cross-encoder/ms-marco-MiniLM-L-6-v2");
+
+        let tuned = example.replace(
+            "[rag]\n",
+            "[rag]\nreranker_model = \"Qwen/Qwen3-Reranker-0.6B\"\nreranker_adapter = \"adapters/L0\"\n\
+             reranker_instruction = \"Find the rule\"\n",
+        );
+        let config = load_config("adapter-qwen3", &tuned).unwrap();
+        assert_eq!(config.rag.reranker_adapter, "adapters/L0");
+        assert_eq!(config.rag.reranker_instruction, "Find the rule");
+        assert_eq!(config.rag.reranker_label(), "Qwen/Qwen3-Reranker-0.6B + adapters/L0");
+
+        // Other cross-encoders have no prompt and no LoRA support in the sidecar.
+        for setting in ["reranker_adapter = \"adapters/L0\"", "reranker_instruction = \"Find the rule\""] {
+            let wrong = example.replace("[rag]\n", &format!("[rag]\n{}\n", setting));
+            let error = load_config("adapter-cross-encoder", &wrong).unwrap_err().to_string();
+            assert!(error.contains("need a Qwen3 reranker"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn the_bharatgen_config_matches_the_qwen3_embedding_config_except_the_adapter() {
+        let plain = load_config(
+            "lrb-qwen3",
+            include_str!("../../examples/tapestry/legal_rag_bench_qwen3_embedding.toml"),
+        ).unwrap();
+        let tuned = load_config(
+            "lrb-bharatgen",
+            include_str!("../../examples/tapestry/legal_rag_bench_qwen3_embedding_bharatgen.toml"),
+        ).unwrap();
+        // Same index, same search and the same reranker settings, so only the adapter differs.
+        assert_eq!(tuned.node.data_dir, plain.node.data_dir);
+        assert_eq!(tuned.rag.corpus_dir, plain.rag.corpus_dir);
+        assert_eq!(tuned.rag.embedding_model, plain.rag.embedding_model);
+        assert_eq!(tuned.rag.reranker_model, plain.rag.reranker_model);
+        assert_eq!(
+            (tuned.rag.top_k, tuned.rag.final_k, tuned.rag.rerank_candidates),
+            (plain.rag.top_k, plain.rag.final_k, plain.rag.rerank_candidates)
+        );
+        assert_eq!(plain.rag.reranker_adapter, "");
+        assert!(tuned.rag.reranker_adapter.ends_with("adapters/L0"), "{}", tuned.rag.reranker_adapter);
+        assert_eq!(tuned.rag.reranker_instruction, "");
+        // Its own API port, so a query can't reach the plain node by mistake.
+        assert_ne!(tuned.network.api_port, plain.network.api_port);
     }
 
     #[test]

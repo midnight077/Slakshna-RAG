@@ -2,6 +2,8 @@
 
     .venv-rag/bin/python scripts/tapestry/check_models.py
     .venv-rag/bin/python scripts/tapestry/check_models.py --embedding-model Qwen/Qwen3-Embedding-0.6B
+    .venv-rag/bin/python scripts/tapestry/check_models.py --embedding-model Qwen/Qwen3-Embedding-0.6B \
+        --reranker-adapter tapestry_monash/tapestry-m1-1-reranking/adapters/L0
 
 Run this once before starting the node: the node gives its sidecar only a few
 minutes to start, which is not enough to download the models as well. It
@@ -9,7 +11,8 @@ prints how long each model took to load; the embedder's similarity between
 one question and a right and a wrong passage, with the time to embed
 passages and a rough estimate for the 4,876 Legal RAG Bench passages; and
 the reranker's scores for the same pair (the right passage should win both
-times) with its time per passage.
+times) with its time per passage. With --reranker-adapter, the reranker is
+loaded with that LoRA adapter merged in, as the node would load it.
 """
 
 import argparse
@@ -32,6 +35,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--embedding-model", default="BAAI/bge-base-en-v1.5")
     p.add_argument("--reranker-model", default="Qwen/Qwen3-Reranker-0.6B")
+    p.add_argument("--reranker-adapter", default="", help="LoRA adapter folder for a Qwen3 reranker")
+    p.add_argument("--reranker-instruction", default="", help="task line of a Qwen3 reranker's prompt")
     args = p.parse_args()
 
     import transformers
@@ -55,8 +60,9 @@ def main():
           f"so loading all 4,876 takes very roughly {seconds / 32 * 4876 * 4 / 60:.0f} min")
 
     started = time.time()
-    reranker = make_reranker(args.reranker_model)
-    print(f"reranker {args.reranker_model} ({type(reranker).__name__}): loaded in {time.time() - started:.0f} s")
+    reranker = make_reranker(args.reranker_model, adapter=args.reranker_adapter,
+                             instruction=args.reranker_instruction)
+    print(f"reranker {reranker.model_name} ({type(reranker).__name__}): loaded in {time.time() - started:.0f} s")
 
     texts = [RIGHT, WRONG] * 10  # 20 passages, like one query
     started = time.time()

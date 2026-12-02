@@ -66,6 +66,8 @@ def cmd_serve(args):
     from rag.generator import make_generator
     from rag.server import create_app
 
+    if (args.reranker_adapter or args.reranker_instruction) and not args.reranker_model:
+        sys.exit("--reranker-adapter and --reranker-instruction need --reranker-model")
     if args.exit_with_parent:
         exit_when_parent_dies()
     store = open_store(args)
@@ -75,10 +77,11 @@ def cmd_serve(args):
         from rag.reranker import make_reranker
 
         print(f"Loading reranker {args.reranker_model}...", file=sys.stderr)
-        reranker = make_reranker(args.reranker_model)
+        reranker = make_reranker(args.reranker_model, adapter=args.reranker_adapter,
+                                 instruction=args.reranker_instruction)
     print(f"Index holds {store.num_chunks} chunks in {describe_commitment(store)}; "
           f"generator: {generator.name} "
-          f"({generator.model}); reranker: {args.reranker_model or 'none'}.", file=sys.stderr)
+          f"({generator.model}); reranker: {reranker.model_name if reranker else 'none'}.", file=sys.stderr)
     uvicorn.run(create_app(store, generator, reranker), host="127.0.0.1", port=args.port, log_level="warning")
 
 
@@ -106,6 +109,12 @@ def main():
                        help="reranker for POST /rerank: a cross-encoder such as "
                             "cross-encoder/ms-marco-MiniLM-L-6-v2, or Qwen/Qwen3-Reranker-0.6B; "
                             "empty = no reranker")
+    serve.add_argument("--reranker-adapter", default="",
+                       help="Qwen3 rerankers only: folder of a LoRA adapter (adapter_config.json + "
+                            "adapter_model.safetensors) to merge into the reranker; empty = none")
+    serve.add_argument("--reranker-instruction", default="",
+                       help="Qwen3 rerankers only: the task line of the prompt; empty = the model card's "
+                            "\"Given a web search query, retrieve relevant passages that answer the query\"")
     serve.add_argument("--exit-with-parent", action="store_true",
                        help="stop when the launching process exits (used by the node)")
     serve.set_defaults(func=cmd_serve)

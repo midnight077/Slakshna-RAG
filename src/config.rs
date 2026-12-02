@@ -326,6 +326,14 @@ pub struct RagConfig {
     /// and then `rerank` must be false.
     #[serde(default = "default_reranker_model")]
     pub reranker_model: String,
+    /// Qwen3 rerankers only: folder of a LoRA adapter (extra weights trained
+    /// for one task) that the sidecar merges into the reranker. Empty = none.
+    #[serde(default)]
+    pub reranker_adapter: String,
+    /// Qwen3 rerankers only: the task line of the reranker's prompt. Empty =
+    /// the model card's default (see `rag/reranker.py`).
+    #[serde(default)]
+    pub reranker_instruction: String,
     /// How many of the best pooled chunks (by similarity) the reranker scores.
     #[serde(default = "default_rerank_candidates")]
     pub rerank_candidates: usize,
@@ -386,8 +394,20 @@ impl Default for RagConfig {
             directory_fallback: true,
             rerank: true,
             reranker_model: default_reranker_model(),
+            reranker_adapter: String::new(),
+            reranker_instruction: String::new(),
             rerank_candidates: default_rerank_candidates(),
         }
+    }
+}
+
+impl RagConfig {
+    /// How query responses name the reranker: the model, plus the adapter if any.
+    /// Matches `reranker_label` in `rag/reranker.py`.
+    pub fn reranker_label(&self) -> String {
+        let model = self.reranker_model.trim();
+        let adapter = self.reranker_adapter.trim();
+        if adapter.is_empty() { model.to_string() } else { format!("{} + {}", model, adapter) }
     }
 }
 
@@ -454,6 +474,12 @@ impl Config {
         }
         if rag.rerank_candidates == 0 {
             return Err("rag.rerank_candidates must be positive".into());
+        }
+        let tuned = !rag.reranker_adapter.trim().is_empty() || !rag.reranker_instruction.trim().is_empty();
+        if tuned && !rag.reranker_model.to_lowercase().contains("qwen3-reranker") {
+            return Err(
+                "rag.reranker_adapter and rag.reranker_instruction need a Qwen3 reranker in rag.reranker_model".into()
+            );
         }
         Ok(config)
     }

@@ -5,6 +5,7 @@
 torch
 sentence-transformers
 transformers>=4.51  # Qwen3 rerankers (rag/reranker.py)
+peft>=0.21  # LoRA adapters for Qwen3 rerankers ([rag] reranker_adapter)
 faiss-cpu
 numpy
 pypdf

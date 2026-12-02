@@ -271,7 +271,8 @@ pub async fn spawn_sidecar(
 
     info!("📚 Starting RAG sidecar on 127.0.0.1:{} ({})", rag.sidecar_port, rag.python);
 
-    let mut child = tokio::process::Command::new(&rag.python)
+    let mut command = tokio::process::Command::new(&rag.python);
+    command
         .arg("rag_engine.py")
         .arg("serve")
         .args(["--data-dir", &node.data_dir])
@@ -281,7 +282,15 @@ pub async fn spawn_sidecar(
         .args(["--generator", &rag.generator])
         .args(["--generator-model", &rag.generator_model])
         .args(["--generator-url", &rag.generator_url])
-        .args(["--reranker-model", rag.reranker_model.trim()])
+        .args(["--reranker-model", rag.reranker_model.trim()]);
+    // Passed only when set, so a sidecar from before these options still starts.
+    if !rag.reranker_adapter.trim().is_empty() {
+        command.args(["--reranker-adapter", rag.reranker_adapter.trim()]);
+    }
+    if !rag.reranker_instruction.trim().is_empty() {
+        command.args(["--reranker-instruction", rag.reranker_instruction.trim()]);
+    }
+    let mut child = command
         .arg("--exit-with-parent")
         .current_dir(".")
         .kill_on_drop(true)

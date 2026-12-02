@@ -257,6 +257,8 @@ A RAG node is an ordinary SLAKSHNA config with `[training] enabled = false` and 
 | `chunks_per_cluster` | `3` | Round-2 chunks per chosen cluster |
 | `rerank` | `true` | Rerank pooled chunks before keeping `final_k`; a query can override it |
 | `reranker_model` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker the sidecar loads: a cross-encoder, or a Qwen3 reranker such as `Qwen/Qwen3-Reranker-0.6B`; `""` loads none (then `rerank` must be `false`). The M9 configs use `ncbi/MedCPT-Cross-Encoder` |
+| `reranker_adapter` | `""` | Qwen3 rerankers only: folder of a LoRA adapter (`adapter_config.json` + `adapter_model.safetensors`, as saved by `peft`) that the sidecar merges into the reranker at start-up; scoring is as fast as without it, and `reranker` in query responses becomes `<model> + <adapter folder>`. `""` = none |
+| `reranker_instruction` | `""` | Qwen3 rerankers only: the task line of the reranker's prompt. `""` = the model card's "Given a web search query, retrieve relevant passages that answer the query" |
 | `rerank_candidates` | `40` | Best pooled chunks (by similarity) the reranker scores. It can only choose among these, so `top_k` and the round-2 settings must bring in more than `final_k` chunks |
 | `directory` | `false` | Serve own centroids and keep peers' directory (enables `directory` mode). It reveals this node's topic map to allowed peers |
 | `peer_timeout_ms`, `select_timeout_ms` | `5000`, `2000` | Per-peer timeouts for chunks / for `hello` and round 1 |
@@ -341,6 +343,8 @@ python3 scripts/tapestry/score.py --answers datasets/tapestry/legal_rag_bench/an
 Search finds the 20 most similar passages; without reranking the first 10 are returned, with it the reranker re-scores all 20 and returns its best 10. `score.py` prints Hit@1/5/10 (the share of questions whose correct passage is first, in the top 5, in the top 10), MRR@10 and the time per question.
 
 `examples/tapestry/legal_rag_bench_qwen3_embedding.toml` runs the same test with `Qwen/Qwen3-Embedding-0.6B` for search, in its own data directory and on its own ports (API 8655). Embedding the corpus with it takes longer than the node waits at startup, so build the index first with `rag_engine.py ingest` (command at the top of that file); the node then skips the passages already indexed.
+
+`examples/tapestry/legal_rag_bench_qwen3_embedding_bharatgen.toml` is that same set-up with a LoRA adapter merged into the reranker (`reranker_adapter`): one trained by BharatGen on Indian court cases (IL-PCSR) for Tapestry M1. It reuses the Qwen3-Embedding node's index (stop that node first: two nodes can't share a data directory at once) and answers on API port 8665. The adapter is not in this repository; its licence doesn't allow sharing it, so it has to be placed at `tapestry_monash/tapestry-m1-1-reranking/` (git-ignored) by someone with access.
 
 Some embedding models (Qwen3-Embedding among them) expect an instruction in front of a question but not in front of a passage, and declare it as their `query` prompt. The sidecar adds it to questions it searches for (`Embedder.embed_queries` in `rag/embedder.py`); models without one, such as bge or MiniLM, are unaffected. Questions a node sends to the sidecar's `/embed` route when querying peers are still embedded like passages, so with such a model the multi-node modes are not yet tuned; one-node (`"scope": "local"`) queries are.
 

@@ -1,0 +1,58 @@
+# Like legal_rag_bench_qwen3_embedding.toml (Qwen3-Embedding-0.6B search,
+# Qwen3-Reranker-0.6B over the top 20, best 10 returned), but the reranker gets
+# BharatGen's LoRA adapter: extra weights they trained on Indian court cases
+# (IL-PCSR) for the Tapestry M1 work. Everything else is the same, so the only
+# difference between the two runs is the adapter.
+#
+# It reuses the qwen node's data_dir, so the index built for that node is used
+# as it is (no new index to build). Two nodes can't share a data_dir at the same
+# time: stop the qwen node before starting this one. Its API port is different
+# (8665), so questions can't reach the wrong node by mistake.
+#
+# The adapter is not in this repository (its licence forbids sharing it). Put
+# BharatGen's repository at tapestry_monash/tapestry-m1-1-reranking first
+# (tapestry_monash/ is git-ignored), then:
+#   ./target/release/iiitd --config examples/tapestry/legal_rag_bench_qwen3_embedding_bharatgen.toml
+
+[federation]
+id = "slakshna-tapestry-legal-rag-bench-qwen3emb"   # Unique, so this node never joins another swarm
+name = "SLAKSHNA Tapestry test"
+
+[training]
+enabled = false
+
+[node]
+id = "tapestry-legal-rag-bench-qwen3emb"
+data_dir = "./data-tapestry-legal-rag-bench-qwen3emb"   # Same index as the qwen node
+
+[network]
+host = "127.0.0.1"          # The HTTP API is reachable from this machine only
+p2p_port = 9120
+api_port = 8665
+ws_port = 8666
+peers = []
+
+[rag]
+enabled = true
+sidecar_port = 8720
+python = ".venv-rag/bin/python"
+corpus_dir = "datasets/tapestry/legal_rag_bench/corpus"
+embedding_model = "Qwen/Qwen3-Embedding-0.6B"
+generator = "none"          # Retrieval only: return passages, write no answer
+top_k = 20                  # Passages found by search
+final_k = 10                # Passages returned
+rerank = true               # A query can still send "rerank": false
+reranker_model = "Qwen/Qwen3-Reranker-0.6B"
+# BharatGen's L0 adapter, seed 13, trained on all IL-PCSR training queries.
+# The other 11 sit next to it (L1, other seeds, BharatGen's site only).
+reranker_adapter = "tapestry_monash/tapestry-m1-1-reranking/adapters/L0"
+rerank_candidates = 20      # All 20 found passages are reranked
+
+[discovery]
+mdns = false                # No other nodes are wanted
+dht = false
+dns = false
+relay = false
+
+[logging]
+level = "info"
