@@ -26,6 +26,7 @@ def load_script(name):
 prepare = load_script("prepare_legal_rag_bench")
 score = load_script("score")
 ask_questions = load_script("ask_questions")
+prepare_ei = load_script("prepare_evidence_inference")
 
 
 class PrepareTest(unittest.TestCase):
@@ -197,6 +198,129 @@ class AskQuestionsTest(unittest.TestCase):
         self.assertEqual(body, {"query": "Intervention: a\nComparator: b\nOutcome: c", "top_k": 20,
                                 "final_k": 10, "scope": "all", "rerank": True, "retrieval": "directory"})
         self.assertEqual(rows[0]["verification"], ["local", "verified"])
+
+
+def sentences(*texts):
+    """Monash-style sentence records; start and end are not used by the converter."""
+    return [{"text": t, "start": 0, "end": 0} for t in texts]
+
+
+def ei_fixture():
+    """Three tiny sites: m1 at monash, b1 at bharatgen, i1 and i2 at iitd."""
+    documents = {
+        "m1": sentences("TITLE: \nDrug A trial\n\n\n\nABSTRACT.BACKGROUND:\nOne two.", "three four five", "six"),
+        "b1": sentences("TITLE: \nWalking\n\n\nBODY:\nAa bb", "w " * 9 + "w", "cc dd"),
+        "i1": sentences("no title here", "x y"),
+        "i2": sentences("TITLE: \nOther\n\nText", "z"),
+    }
+    sites = {"monash": {"m1"}, "bharatgen": {"b1"}, "iitd": {"i1", "i2"}}
+    query = "Intervention: a\nComparator: b\nOutcome: c"
+    tests = {
+        "monash": [{"id": 10, "docid": "m1", "query": query, "positive": [2]}],
+        "bharatgen": [{"id": 20, "docid": "b1", "query": "q20", "positive": [1]},
+                      {"id": 21, "docid": "b1", "query": "q21", "positive": []}],
+        "iitd": [{"id": 30, "docid": "i1", "query": "q30", "positive": [0, 1]}],
+    }
+    return documents, sites, tests
+
+
+class PrepareEvidenceInferenceTest(unittest.TestCase):
+    def test_title_is_read_from_the_title_line(self):
+        self.assertEqual(prepare_ei.article_title(sentences("TITLE: \nA  trial\nof B\n\n\nABSTRACT: x")),
+                         "A trial of B")
+        self.assertEqual(prepare_ei.article_title(sentences("Results were good.")), "")
+        self.assertEqual(prepare_ei.article_title([]), "")
+
+    def test_passages_follow_sentence_boundaries_and_carry_the_title(self):
+        doc = sentences("TITLE: \nT\n\nHead: a b", "c d e", "f g", "h")
+        passages = prepare_ei.article_passages("7", doc, max_words=5)
+        self.assertEqual([(pid, held) for pid, _, held in passages], [("7-0", {0}), ("7-1", {1, 2}), ("7-2", {3})])
+        self.assertEqual(passages[0][1], "TITLE: T Head: a b")       # already holds the title
+        self.assertEqual(passages[1][1], "T\n\nc d e f g")
+        self.assertEqual(passages[2][1], "T\n\nh")
+
+    def test_a_too_long_sentence_is_cut_and_shared_by_its_passages(self):
+        doc = sentences("a b", "w1 w2 w3 w4 w5 w6 w7", "c")
+        passages = prepare_ei.article_passages("9", doc, max_words=3)
+        self.assertEqual([p[1] for p in passages], ["a b", "w1 w2 w3", "w4 w5 w6", "w7 c"])
+        self.assertEqual([sorted(p[2]) for p in passages], [[0], [1], [1], [1, 2]])
+        self.assertTrue(all(len(p[1].split()) <= 3 for p in passages))
+
+    def test_convert_corpora_questions_and_gold(self):
+        documents, sites, tests = ei_fixture()
+        corpora, questions, answers, stats = prepare_ei.convert(documents, sites, tests, max_words=8)
+        self.assertEqual(corpora["all"], corpora["monash"] + corpora["bharatgen"] + corpora["iitd"])
+        self.assertEqual({p["id"].rsplit("-", 1)[0] for p in corpora["iitd"]}, {"i1", "i2"})
+        self.assertEqual([p["id"] for p in corpora["monash"]], ["m1-0", "m1-1"])
+        self.assertEqual(corpora["monash"][1]["content"], "Drug A trial\n\nthree four five six")
+        self.assertEqual(questions[0], {"qid": "10", "question": "Intervention: a\nComparator: b\nOutcome: c",
+                                        "site": "monash"})
+        gold = {a["qid"]: a["passage_ids"] for a in answers}
+        self.assertEqual(gold, {"10": ["m1-1"], "20": ["b1-1", "b1-2"], "30": ["i1-0"]})
+        self.assertEqual({a["qid"]: (a["article"], a["site"]) for a in answers}["20"], ("b1", "bharatgen"))
+        self.assertEqual(stats["sites"]["bharatgen"]["left_out_without_gold"], ["21"])
+        self.assertEqual(stats["usable_questions"], 3)
+        self.assertEqual(stats["articles_without_title"], 1)
+        self.assertEqual(stats["sentences_over_max_words_cut"], 1)
+        self.assertEqual(stats["gold_passages_per_question"], {1: 2, 2: 1})
+
+    def test_overlapping_or_incomplete_sites_are_refused(self):
+        documents, sites, tests = ei_fixture()
+        with self.assertRaises(ValueError):
+            prepare_ei.convert(documents, dict(sites, iitd={"i1", "i2", "m1"}), tests)
+        with self.assertRaises(ValueError):
+            prepare_ei.convert(documents, dict(sites, iitd={"i1"}), tests)
+
+    def test_a_question_about_another_sites_article_is_refused(self):
+        documents, sites, tests = ei_fixture()
+        tests["iitd"].append({"id": 31, "docid": "m1", "query": "q", "positive": [0]})
+        with self.assertRaises(ValueError):
+            prepare_ei.convert(documents, sites, tests)
+
+    def test_identical_passages_are_reported(self):
+        documents = {"a": sentences("same words"), "b": sentences("same words")}
+        sites = {"monash": {"a"}, "bharatgen": {"b"}, "iitd": set()}
+        tests = {"monash": [{"id": 1, "docid": "a", "query": "q", "positive": [0]}], "bharatgen": [], "iitd": []}
+        stats = prepare_ei.convert(documents, sites, tests)[3]
+        self.assertEqual(stats["passages_with_identical_text"], 2)
+        self.assertEqual(stats["gold_passages_with_identical_text"], ["a-0"])
+
+    def test_sample_is_fixed_and_per_site(self):
+        questions = [{"qid": f"{site}{i}", "site": site} for site in prepare_ei.SITES for i in range(50)]
+        first = prepare_ei.draw_sample(questions)
+        self.assertEqual(first, prepare_ei.draw_sample(list(questions)))
+        self.assertEqual({site: sum(q["site"] == site for q in first) for site in prepare_ei.SITES},
+                         {"monash": 33, "bharatgen": 33, "iitd": 34})
+        self.assertEqual(first, [q for q in questions if q in first])   # original order kept
+        with self.assertRaises(ValueError):
+            prepare_ei.draw_sample(questions[:10])
+
+    def test_main_writes_every_file(self):
+        documents, sites, tests = ei_fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            monash = os.path.join(tmp, "monash")
+            os.makedirs(os.path.join(monash, "prepared"))
+            with open(os.path.join(monash, "prepared", "documents.json"), "w") as f:
+                json.dump(documents, f)
+            for site in prepare_ei.SITES:
+                os.makedirs(os.path.join(monash, "v2", site))
+                with open(os.path.join(monash, "v2", site, "documents.json"), "w") as f:
+                    json.dump({d: documents[d] for d in sites[site]}, f)
+                with open(os.path.join(monash, "v2", site, "test.json"), "w") as f:
+                    json.dump(tests[site], f)
+            out = os.path.join(tmp, "out")
+            with mock.patch.object(prepare_ei, "SAMPLE_SIZES", {"monash": 1, "bharatgen": 1, "iitd": 1}), \
+                    mock.patch.object(sys, "argv", ["x", "--monash", monash, "--out", out]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                prepare_ei.main()
+            names = sorted(os.path.relpath(os.path.join(d, f), out) for d, _, fs in os.walk(out) for f in fs)
+            self.assertEqual(names, ["answers.jsonl", "corpus/all/evidence_inference.jsonl",
+                                     "corpus/bharatgen/evidence_inference.jsonl",
+                                     "corpus/iitd/evidence_inference.jsonl",
+                                     "corpus/monash/evidence_inference.jsonl", "questions.jsonl",
+                                     "questions_sample100.jsonl", "stats.json"])
+            with open(os.path.join(out, "stats.json")) as f:
+                self.assertEqual(json.load(f)["sample"], {"monash": 1, "bharatgen": 1, "iitd": 1})
 
 
 if __name__ == "__main__":
