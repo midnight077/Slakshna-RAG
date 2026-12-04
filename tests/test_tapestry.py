@@ -1,8 +1,16 @@
 """The Tapestry test scripts: data conversion and scoring (scripts/tapestry/)."""
 
+import contextlib
+import http.server
 import importlib.util
+import io
+import json
 import os
+import sys
+import tempfile
+import threading
 import unittest
+from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
@@ -17,6 +25,7 @@ def load_script(name):
 
 prepare = load_script("prepare_legal_rag_bench")
 score = load_script("score")
+ask_questions = load_script("ask_questions")
 
 
 class PrepareTest(unittest.TestCase):
@@ -70,6 +79,124 @@ class ScoreTest(unittest.TestCase):
         first = {1: 3, 2: 1, 3: None, 4: 2}
         second = {1: 1, 2: 2, 3: None, 4: 2}
         self.assertEqual(score.compare(first, second), (1, 1, 2))
+
+
+PEER_A = "a" * 64
+PEER_B = "b" * 64
+
+
+def node_response(peers=None, peer_flags=()):
+    """A /rag/query response with one local and one peer passage."""
+    return {
+        "retrieval": "directory",
+        "answer": "",
+        "contexts": [
+            {"chunk_id": "doc1-0", "score": 0.8, "node_id": "me", "verification": "local", "rerank_score": 2.0},
+            {"chunk_id": "doc2-3", "score": 0.7, "node_id": "peerA", "verification": "verified",
+             "rerank_score": 1.0, "flags": list(peer_flags)},
+        ],
+        "peers": peers if peers is not None else [
+            {"endpoint_id": PEER_A, "status": "ok", "chunks": 8, "selected_clusters": [3],
+             "selected_via": "directory", "flags": []},
+            {"endpoint_id": PEER_B, "status": "ok", "chunks": 0, "selected_clusters": [],
+             "selected_via": "directory", "flags": []},
+        ],
+        "timings_ms": {"total": 120},
+        "reranker": "Qwen/Qwen3-Reranker-0.6B",
+    }
+
+
+class FakeNode(http.server.BaseHTTPRequestHandler):
+    """Answers POST /rag/query with `node_response()` and keeps the bodies."""
+    bodies = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        FakeNode.bodies.append((self.path, body))
+        data = json.dumps(node_response()).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class AskQuestionsTest(unittest.TestCase):
+    def test_default_body_is_the_old_local_query(self):
+        self.assertEqual(ask_questions.request_body("q?", 20, 10, False),
+                         {"query": "q?", "top_k": 20, "final_k": 10, "scope": "local", "rerank": False})
+
+    def test_body_with_scope_and_retrieval(self):
+        body = ask_questions.request_body("q?", 20, 10, True, scope="all", retrieval="directory")
+        self.assertEqual(body["scope"], "all")
+        self.assertEqual(body["retrieval"], "directory")
+        self.assertTrue(body["rerank"])
+
+    def test_summary_keeps_where_each_passage_came_from_and_the_peers(self):
+        row = ask_questions.summarize(7, node_response(), 1.23456)
+        self.assertEqual(row["passage_ids"], ["doc1-0", "doc2-3"])
+        self.assertEqual(row["verification"], ["local", "verified"])
+        self.assertEqual(row["node_ids"], ["me", "peerA"])
+        self.assertEqual(row["context_flags"], [[], []])
+        self.assertEqual(row["retrieval"], "directory")
+        self.assertEqual([p["chunks"] for p in row["peers"]], [8, 0])
+        self.assertEqual(row["seconds"], 1.235)
+        self.assertEqual(ask_questions.peer_problems(row), [])
+
+    def test_peer_problems_are_reported(self):
+        peers = [
+            {"endpoint_id": PEER_A, "status": "timeout", "error": "no answer in 15000 ms", "flags": []},
+            {"endpoint_id": PEER_B, "status": "ok", "selected_via": "round1", "flags": ["score_mismatch"]},
+        ]
+        row = ask_questions.summarize(1, node_response(peers, peer_flags=["score_mismatch"]), 1.0)
+        self.assertEqual(ask_questions.peer_problems(row), [
+            "peer aaaaaaaaaa: timeout no answer in 15000 ms",
+            "peer bbbbbbbbbb: score_mismatch",
+            "peer bbbbbbbbbb: no fresh directory, used round 1",
+            "passage: score_mismatch",
+        ])
+
+    def test_no_peer_asked_is_a_problem_only_when_peers_were_wanted(self):
+        row = {"retrieval": "directory", "peers": []}
+        self.assertEqual(ask_questions.peer_problems(row, "local"), [])
+        self.assertEqual(ask_questions.peer_problems(row, "all"),
+                         ["no peer was asked (the node knows no peers yet?)"])
+
+    def test_round1_is_only_a_problem_in_directory_mode(self):
+        row = {"retrieval": "two_round", "peers": [{"endpoint_id": PEER_A, "status": "ok",
+                                                   "selected_via": "round1", "flags": []}]}
+        self.assertEqual(ask_questions.peer_problems(row), [])
+
+    def test_run_against_a_fake_node_sends_the_options_and_resumes(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), FakeNode)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)  # cleanups run last first: shut down, then close
+        self.addCleanup(server.shutdown)
+        FakeNode.bodies = []
+        with tempfile.TemporaryDirectory() as tmp:
+            questions = os.path.join(tmp, "q.jsonl")
+            with open(questions, "w") as f:
+                f.write(json.dumps({"qid": "e1", "question": "Intervention: a\nComparator: b\nOutcome: c"}) + "\n")
+                f.write(json.dumps({"qid": "e2", "question": "second"}) + "\n")
+            out = os.path.join(tmp, "res", "out.jsonl")
+            argv = ["ask_questions.py", "--api", f"http://127.0.0.1:{server.server_port}",
+                    "--questions", questions, "--scope", "all", "--retrieval", "directory",
+                    "--rerank", "on", "--out", out]
+            for _ in range(2):  # the second run finds both answers and asks nothing
+                with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+                    ask_questions.main()
+            with open(out) as f:
+                rows = [json.loads(line) for line in f]
+        self.assertEqual([r["qid"] for r in rows], ["e1", "e2"])
+        self.assertEqual(len(FakeNode.bodies), 2)
+        path, body = FakeNode.bodies[0]
+        self.assertEqual(path, "/rag/query")
+        self.assertEqual(body, {"query": "Intervention: a\nComparator: b\nOutcome: c", "top_k": 20,
+                                "final_k": 10, "scope": "all", "rerank": True, "retrieval": "directory"})
+        self.assertEqual(rows[0]["verification"], ["local", "verified"])
 
 
 if __name__ == "__main__":
