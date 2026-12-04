@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from rag.merkle import cluster_hash, fold_proof  # noqa: E402
 from rag.server import create_app  # noqa: E402
 from rag.store import VectorStore  # noqa: E402
-from test_rag_store import CLUSTER_DOCS, FakeEmbedder, verify_chunk  # noqa: E402
+from test_rag_store import CLUSTER_DOCS, KEYWORDS, FakeEmbedder, verify_chunk  # noqa: E402
 
 
 class NoGenerator:
@@ -39,6 +39,18 @@ class FakeReranker:
     def score(self, query, texts):
         words = query.lower().split()
         return [float(sum(text.lower().split().count(w) for w in words)) for text in texts]
+
+
+class QueryPromptEmbedder(FakeEmbedder):
+    """Like FakeEmbedder, but questions get an "instruction" (an extra
+    keyword), so a question's vector differs from the same text as a passage."""
+
+    def embed_queries(self, texts):
+        return self.embed([KEYWORDS[0] + " " + text for text in texts])
+
+
+def decode_vectors(result):
+    return np.array([np.frombuffer(bytes.fromhex(v), dtype="<f4") for v in result["vectors"]])
 
 
 class SidecarRouteTests(unittest.TestCase):
@@ -73,6 +85,24 @@ class SidecarRouteTests(unittest.TestCase):
         decoded = np.array([np.frombuffer(bytes.fromhex(v), dtype="<f4") for v in result["vectors"]])
         np.testing.assert_array_equal(decoded, FakeEmbedder().embed(["moon base", "rhino"]))
         self.assertEqual(self.post("/embed", {"texts": []})["vectors"], [])
+
+    def test_embed_with_query_flag_uses_the_query_instruction(self):
+        embedder = QueryPromptEmbedder()
+        client = TestClient(create_app(VectorStore(self.tmp.name + "/q", embedder), NoGenerator()))
+        texts = ["rhino by the river"]
+
+        def embed(body):
+            response = client.post("/embed", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            return decode_vectors(response.json())
+
+        as_question = embed({"texts": texts, "query": True})
+        as_passage = embed({"texts": texts})
+        np.testing.assert_array_equal(as_question, embedder.embed_queries(texts))
+        np.testing.assert_array_equal(as_passage, embedder.embed(texts))
+        np.testing.assert_array_equal(embed({"texts": texts, "query": False}), as_passage)
+        self.assertFalse(np.allclose(as_question, as_passage))
+        self.assertEqual(embed({"texts": [], "query": True}).size, 0)
 
     def test_centroids_verify_against_root(self):
         result = self.post("/centroids", {"query": "rhino by the river", "n": 2})

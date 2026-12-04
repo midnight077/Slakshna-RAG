@@ -342,7 +342,7 @@ Search finds the 20 most similar passages; without reranking the first 10 are re
 
 `examples/tapestry/legal_rag_bench_qwen3_embedding.toml` runs the same test with `Qwen/Qwen3-Embedding-0.6B` for search, in its own data directory and on its own ports (API 8655). Embedding the corpus with it takes longer than the node waits at startup, so build the index first with `rag_engine.py ingest` (command at the top of that file); the node then skips the passages already indexed.
 
-Some embedding models (Qwen3-Embedding among them) expect an instruction in front of a question but not in front of a passage, and declare it as their `query` prompt. The sidecar adds it to questions it searches for (`Embedder.embed_queries` in `rag/embedder.py`); models without one, such as bge or MiniLM, are unaffected. Questions a node sends to the sidecar's `/embed` route when querying peers are still embedded like passages, so with such a model the multi-node modes are not yet tuned; one-node (`"scope": "local"`) queries are.
+Some embedding models (Qwen3-Embedding among them) expect an instruction in front of a question but not in front of a passage, and declare it as their `query` prompt. The sidecar adds it to questions it searches for (`Embedder.embed_queries` in `rag/embedder.py`); models without one, such as bge or MiniLM, are unaffected. When a node asks its peers, it also embeds the question itself (to pick their clusters and re-check their scores); it does so through the sidecar's `/embed` route with `"query": true`, so its question vector is the one the peers use. `/embed` without that flag embeds passages.
 
 ## 12. Repository layout
 

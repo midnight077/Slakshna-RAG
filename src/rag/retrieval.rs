@@ -748,11 +748,8 @@ impl RagService {
                 .iter()
                 .map(|peer| self.round1(link, *peer, query, query_started)),
         );
-        let query_text = [query];
-        let (embedded, mut states) = tokio::join!(self.sidecar.embed(&query_text), round1);
-        let q = embedded?
-            .pop()
-            .ok_or("the sidecar returned no query embedding")?;
+        let (embedded, mut states) = tokio::join!(self.sidecar.embed_query(query), round1);
+        let q = embedded?;
 
         // Score every verified centroid ourselves and pick the winners.
         let mut candidates = Vec::new();
@@ -828,7 +825,7 @@ impl RagService {
         );
         let embed = async {
             if self.config.rescore {
-                Some(self.sidecar.embed(&[query]).await)
+                Some(self.sidecar.embed_query(query).await)
             } else {
                 None
             }
@@ -838,9 +835,7 @@ impl RagService {
 
         let rescore_started = Instant::now();
         if let Some(embedded) = embedded {
-            let q = embedded?
-                .pop()
-                .ok_or("the sidecar returned no query embedding")?;
+            let q = embedded?;
             self.rescore(&mut states, &q).await?;
         }
         let rescore_ms = rescore_started.elapsed().as_millis() as u64;
@@ -938,11 +933,8 @@ impl RagService {
                 .iter()
                 .map(|peer| self.round1(link, *peer, query, query_started)),
         );
-        let query_text = [query];
-        let (embedded, fallback_states) = tokio::join!(self.sidecar.embed(&query_text), round1);
-        let q = embedded?
-            .pop()
-            .ok_or("the sidecar returned no query embedding")?;
+        let (embedded, fallback_states) = tokio::join!(self.sidecar.embed_query(query), round1);
+        let q = embedded?;
 
         // Score locally: every stored centroid, plus fallback peers' round 1.
         let directory_peers: Vec<EndpointId> = states.iter().map(|s| s.peer).collect();

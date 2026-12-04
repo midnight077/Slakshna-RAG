@@ -37,6 +37,9 @@ class IngestRequest(BaseModel):
 
 class EmbedRequest(BaseModel):
     texts: List[str]
+    # True: the texts are questions and get the model's query instruction
+    # (as /retrieve, /centroids and /search_clusters do); False: passages.
+    query: bool = False
 
 
 class RerankRequest(BaseModel):
@@ -85,7 +88,8 @@ def create_app(store, generator, reranker=None):
 
     @app.post("/embed")
     def embed(request: EmbedRequest):
-        vectors = store.embedder.embed(request.texts) if request.texts else []
+        encode = store.embedder.embed_queries if request.query else store.embedder.embed
+        vectors = encode(request.texts) if request.texts else []
         return {"dim": store.embedder.dim, "vectors": [centroid_bytes(v).hex() for v in vectors]}
 
     @app.post("/rerank")

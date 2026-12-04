@@ -69,6 +69,12 @@ async fn read_json<R: DeserializeOwned>(path: &str, response: reqwest::Response)
     Ok(response.json::<R>().await?)
 }
 
+/// Body of an `/embed` request. `query: true` makes the sidecar add the
+/// embedding model's query instruction; passages are embedded without it.
+fn embed_request(texts: &[&str], query: bool) -> serde_json::Value {
+    serde_json::json!({ "texts": texts, "query": query })
+}
+
 #[derive(Clone)]
 pub struct SidecarClient {
     base_url: String,
@@ -137,18 +143,28 @@ impl SidecarClient {
         ).await
     }
 
-    /// Embed texts with this node's model: unit vectors, one per text.
+    /// Embed passages with this node's model: unit vectors, one per text.
     pub async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, BoxError> {
+        self.embed_body(&embed_request(texts, false)).await
+    }
+
+    /// Embed a question the way the sidecar does for its own searches: with
+    /// the model's query instruction, if it has one (e.g. Qwen3-Embedding).
+    /// Peers embed questions this way, so their scores match this vector.
+    pub async fn embed_query(&self, query: &str) -> Result<Vec<f32>, BoxError> {
+        self.embed_body(&embed_request(&[query], true))
+            .await?
+            .pop()
+            .ok_or_else(|| "the sidecar returned no query embedding".into())
+    }
+
+    async fn embed_body(&self, body: &serde_json::Value) -> Result<Vec<Vec<f32>>, BoxError> {
         #[derive(Deserialize)]
         struct Embedded {
             dim: u32,
             vectors: Vec<String>,
         }
-        let embedded: Embedded = self.post(
-            "/embed",
-            &serde_json::json!({ "texts": texts }),
-            RETRIEVE_TIMEOUT,
-        ).await?;
+        let embedded: Embedded = self.post("/embed", body, RETRIEVE_TIMEOUT).await?;
         embedded.vectors
             .iter()
             .map(|v| decode_f32le(v, embedded.dim))
@@ -300,5 +316,52 @@ pub async fn spawn_sidecar(
             return Err("RAG sidecar did not become ready in time".into());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{ routing::post, Json, Router };
+    use serde_json::{ json, Value };
+    use std::sync::{ Arc, Mutex };
+
+    /// A stand-in sidecar on a free local port: `/embed` answers with the
+    /// unit vector (0.6, 0.8) for every text and keeps each request body.
+    async fn fake_sidecar() -> (SidecarClient, Arc<Mutex<Vec<Value>>>) {
+        // reqwest needs the crypto provider that `main` installs at start-up.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&bodies);
+        let app = Router::new().route("/embed", post(move |Json(body): Json<Value>| {
+            let log = Arc::clone(&log);
+            async move {
+                let n = body["texts"].as_array().map_or(0, |texts| texts.len());
+                log.lock().unwrap().push(body);
+                let vector: String = [0.6f32, 0.8]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .map(|b| format!("{:02x}", b))
+                    .collect();
+                Json(json!({ "dim": 2, "vectors": vec![vector; n] }))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (SidecarClient::new(port), bodies)
+    }
+
+    #[tokio::test]
+    async fn questions_ask_for_the_query_instruction_and_passages_do_not() {
+        let (client, bodies) = fake_sidecar().await;
+
+        assert_eq!(client.embed_query("which drug?").await.unwrap(), vec![0.6, 0.8]);
+        let passages = client.embed(&["passage one", "passage two"]).await.unwrap();
+        assert_eq!(passages, vec![vec![0.6, 0.8], vec![0.6, 0.8]]);
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies[0], json!({ "texts": ["which drug?"], "query": true }));
+        assert_eq!(bodies[1], json!({ "texts": ["passage one", "passage two"], "query": false }));
     }
 }

@@ -138,9 +138,9 @@ impl RagService {
                     | RequestBody::Search { query, .. } => query,
                     RequestBody::Hello | RequestBody::Directory => return,
                 };
-                let query_vec = match self.sidecar.embed(&[query.as_str()]).await {
-                    Ok(mut vectors) if !vectors.is_empty() => vectors.remove(0),
-                    _ => {
+                let query_vec = match self.sidecar.embed_query(query).await {
+                    Ok(vector) => vector,
+                    Err(_) => {
                         warn!("😈 fake_centroid: could not embed the query; answering honestly");
                         return;
                     }
