@@ -155,6 +155,20 @@ class ScoreTest(unittest.TestCase):
         self.assertIn("| two | 1 | 0.00 | 0.50 | 0.50 | - | 0.250 | - | - | - |", out)
         self.assertIn("higher for 0 questions, lower for 2, and at the same place for 0", out)
 
+    def test_questions_file_limits_the_scored_questions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            questions = os.path.join(tmp, "q.jsonl")
+            with open(questions, "w") as f:
+                f.write(json.dumps({"qid": 1, "question": "?"}) + "\n")
+            out = self.run_score([{"qid": 1, "passage_id": "g"}, {"qid": 2, "passage_id": "h"}],
+                                 {"one": [{"qid": 1, "passage_ids": ["g"]}]}, "--questions", questions)
+            self.assertIn("All questions (1 questions)", out)
+            self.assertIn("| one | 0 | 1.00 |", out)
+            with open(questions, "a") as f:
+                f.write(json.dumps({"qid": 3, "question": "?"}) + "\n")
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.run_score([{"qid": 1, "passage_id": "g"}], {"one": []}, "--questions", questions)
+
     def test_home_site_needs_sites(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.run_score([{"qid": 1, "passage_id": "g"}], {"one": []}, "--home-site", "iitd")

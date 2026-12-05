@@ -23,6 +23,8 @@ Then a second table of checks per run:
     Rerank failed          questions where the reranker failed and similarity order was kept
     From peers             share of the returned passages that came from a peer
     Peer seconds           median time spent on peers (choosing clusters, fetching, re-checking scores)
+--questions FILE scores only the questions in FILE (the file the runs asked;
+default: every question in --answers).
 --home-site SITE repeats the first table for the questions whose article is on
 SITE's node and for those whose article is on a peer.
 With exactly two runs it also counts the questions where the second run put
@@ -157,11 +159,18 @@ def table(title, runs, gold, articles, qids):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--answers", required=True)
+    p.add_argument("--questions", help="score only these questions (a questions file); default: all answers")
     p.add_argument("--home-site", help="the asking node's site; adds tables for its own and its peers' articles")
     p.add_argument("runs", nargs="+", help="files written by ask_questions.py")
     args = p.parse_args()
 
     gold, articles, sites = read_answers(args.answers)
+    if args.questions:
+        asked = [row["qid"] for row in read_jsonl(args.questions)]
+        unknown = [q for q in asked if q not in gold]
+        if unknown:
+            p.error(f"{len(unknown)} questions have no answer, e.g. {unknown[0]!r}")
+        gold = {q: gold[q] for q in asked}
     if args.home_site and sites is None:
         p.error("--home-site needs a \"site\" on every line of --answers")
     if args.home_site and args.home_site not in set(sites.values()):
