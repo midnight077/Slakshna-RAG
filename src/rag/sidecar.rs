@@ -12,6 +12,9 @@ use tracing::info;
 /// How long to wait for a freshly started sidecar to load its embedding model.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 const RETRIEVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Embedding re-checks the peers' passages (up to a few dozen, each a few
+/// hundred words) on CPU; with a 0.6B model that can take well over a minute.
+const EMBED_TIMEOUT: Duration = Duration::from_secs(180);
 /// Generation runs a language model on CPU and can take most of a minute.
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(600);
 const INGEST_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -69,6 +72,16 @@ async fn read_json<R: DeserializeOwned>(path: &str, response: reqwest::Response)
     Ok(response.json::<R>().await?)
 }
 
+/// A failed request to the sidecar in words: a timeout says so (reqwest's own
+/// message for it, "error sending request", reads like a dead sidecar).
+fn request_error(base_url: &str, path: &str, timeout: Duration, e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("RAG sidecar at {} did not answer {} within {:?}", base_url, path, timeout)
+    } else {
+        format!("RAG sidecar unreachable at {}: {}", base_url, e)
+    }
+}
+
 /// Body of an `/embed` request. `query: true` makes the sidecar add the
 /// embedding model's query instruction; passages are embedded without it.
 fn embed_request(texts: &[&str], query: bool) -> serde_json::Value {
@@ -102,7 +115,7 @@ impl SidecarClient {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| format!("RAG sidecar unreachable at {}: {}", self.base_url, e))?;
+            .map_err(|e| request_error(&self.base_url, path, timeout, e))?;
         Ok(response)
     }
 
@@ -164,7 +177,7 @@ impl SidecarClient {
             dim: u32,
             vectors: Vec<String>,
         }
-        let embedded: Embedded = self.post("/embed", body, RETRIEVE_TIMEOUT).await?;
+        let embedded: Embedded = self.post("/embed", body, EMBED_TIMEOUT).await?;
         embedded.vectors
             .iter()
             .map(|v| decode_f32le(v, embedded.dim))
@@ -201,7 +214,7 @@ impl SidecarClient {
             .timeout(RETRIEVE_TIMEOUT)
             .send()
             .await
-            .map_err(|e| format!("RAG sidecar unreachable at {}: {}", self.base_url, e))?;
+            .map_err(|e| request_error(&self.base_url, "/commitment", RETRIEVE_TIMEOUT, e))?;
         read_json("/commitment", response).await
     }
 
@@ -213,7 +226,7 @@ impl SidecarClient {
             .timeout(RETRIEVE_TIMEOUT)
             .send()
             .await
-            .map_err(|e| format!("RAG sidecar unreachable at {}: {}", self.base_url, e))?;
+            .map_err(|e| request_error(&self.base_url, "/clusters", RETRIEVE_TIMEOUT, e))?;
         read_json("/clusters", response).await
     }
 
@@ -323,6 +336,7 @@ pub async fn spawn_sidecar(
 mod tests {
     use super::*;
     use axum::{ routing::post, Json, Router };
+    use std::time::Duration;
     use serde_json::{ json, Value };
     use std::sync::{ Arc, Mutex };
 
@@ -345,6 +359,9 @@ mod tests {
                     .collect();
                 Json(json!({ "dim": 2, "vectors": vec![vector; n] }))
             }
+        })).route("/slow", post(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Json(json!({}))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -363,5 +380,18 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies[0], json!({ "texts": ["which drug?"], "query": true }));
         assert_eq!(bodies[1], json!({ "texts": ["passage one", "passage two"], "query": false }));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_reported_as_a_timeout_not_as_unreachable() {
+        let (client, _) = fake_sidecar().await;
+        let error = client.send("/slow", &json!({}), Duration::from_millis(200)).await.unwrap_err().to_string();
+        assert!(error.contains("did not answer /slow within 200ms"), "{}", error);
+
+        // Nothing listens on a port that was just freed: that is "unreachable".
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let closed = SidecarClient::new(port);
+        let error = closed.send("/embed", &json!({}), Duration::from_secs(5)).await.unwrap_err().to_string();
+        assert!(error.contains("unreachable"), "{}", error);
     }
 }
