@@ -81,6 +81,84 @@ class ScoreTest(unittest.TestCase):
         second = {1: 1, 2: 2, 3: None, 4: 2}
         self.assertEqual(score.compare(first, second), (1, 1, 2))
 
+    def test_several_gold_passages_any_one_counts(self):
+        self.assertEqual(score.gold_rank(["x", "g2", "g1"], {"g1", "g2"}), 2)
+        self.assertEqual(score.gold_rank(["x", "g1"], ["g1"]), 2)
+        self.assertIsNone(score.gold_rank(["x", "y"], {"g1", "g2"}))
+
+    def test_article_rank_uses_the_id_prefix(self):
+        self.assertEqual(score.article_of("12345-3"), "12345")
+        self.assertEqual(score.article_of("1.2-c2-s2"), "1.2-c2")
+        rows = [{"qid": "a", "passage_ids": ["9-0", "7-4", "7-0"]}]
+        self.assertEqual(score.ranks(rows, {"a": "7"}, key=score.article_of), {"a": 2})
+
+    def test_read_answers_old_and_new_formats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = os.path.join(tmp, "old.jsonl"), os.path.join(tmp, "new.jsonl")
+            with open(old, "w") as f:
+                f.write(json.dumps({"qid": 1, "passage_id": "g"}) + "\n")
+            with open(new, "w") as f:
+                f.write(json.dumps({"qid": "q", "passage_ids": ["7-1", "7-2"], "article": "7", "site": "iitd"}) + "\n")
+            self.assertEqual(score.read_answers(old), ({1: ["g"]}, None, None))
+            self.assertEqual(score.read_answers(new), ({"q": ["7-1", "7-2"]}, {"q": "7"}, {"q": "iitd"}))
+
+    def test_checks_count_peer_problems_rerank_failures_and_peer_passages(self):
+        rows = [
+            {"qid": 1, "flags": ["rerank_failed"], "verification": ["local", "verified"],
+             "peers": [{"status": "ok", "flags": []}], "context_flags": [[], []], "timings_ms": {"peer_retrieve": 2000}},
+            {"qid": 2, "flags": [], "verification": ["verified", "verified"],
+             "peers": [{"status": "timeout", "flags": []}], "context_flags": [[], []], "timings_ms": {"peer_retrieve": 4000}},
+            {"qid": 3, "flags": [], "verification": ["local", "local"],
+             "peers": [{"status": "ok", "flags": []}], "context_flags": [[], ["score_mismatch"]]},
+            {"qid": 4, "error": "timeout"},
+        ]
+        self.assertEqual(score.checks(rows), (2, 1, 0.5, 3.0))
+        self.assertEqual(score.checks([{"qid": 1, "passage_ids": []}]), (0, 0, None, None))
+
+    def run_score(self, answers, runs, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            answer_path = os.path.join(tmp, "answers.jsonl")
+            with open(answer_path, "w") as f:
+                f.writelines(json.dumps(row) + "\n" for row in answers)
+            paths = []
+            for name, rows in runs.items():
+                paths.append(os.path.join(tmp, name + ".jsonl"))
+                with open(paths[-1], "w") as f:
+                    f.writelines(json.dumps(row) + "\n" for row in rows)
+            argv = ["score.py", "--answers", answer_path, *extra, *paths]
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as out:
+                score.main()
+        return out.getvalue()
+
+    def test_main_splits_home_and_peer_articles(self):
+        answers = [{"qid": "h", "passage_ids": ["1-0"], "article": "1", "site": "iitd"},
+                   {"qid": "p", "passage_ids": ["2-5", "2-6"], "article": "2", "site": "monash"}]
+        rows = [{"qid": "h", "passage_ids": ["1-0", "2-0"], "verification": ["local", "verified"], "seconds": 1.0},
+                {"qid": "p", "passage_ids": ["1-0", "2-0"], "verification": ["local", "verified"], "seconds": 3.0}]
+        out = self.run_score(answers, {"run": rows}, "--home-site", "iitd")
+        lines = out.splitlines()
+        self.assertIn("All questions (2 questions)", out)
+        self.assertIn("Article on the iitd node (1 questions)", out)
+        self.assertIn("Article on a peer (1 questions)", out)
+        rows_out = [line for line in lines if line.startswith("| run |")]
+        # all: hit@1 0.5 (h first), MRR 0.5, article hit 1.0 (p's article at rank 2)
+        self.assertEqual(rows_out[0], "| run | 0 | 0.50 | 0.50 | 0.50 | - | 0.500 | 1.00 | 2.00 | - |")
+        self.assertEqual(rows_out[1], "| run | 0 | 1.00 | 1.00 | 1.00 | - | 1.000 | 1.00 | 1.00 | - |")
+        self.assertEqual(rows_out[2], "| run | 0 | 0.00 | 0.00 | 0.00 | - | 0.000 | 1.00 | 3.00 | - |")
+        self.assertEqual(rows_out[3], "| run | 0 | 0 | 50% | - |")
+
+    def test_main_reads_old_answer_files(self):
+        out = self.run_score([{"qid": 1, "passage_id": "g"}, {"qid": 2, "passage_id": "h"}],
+                             {"one": [{"qid": 1, "passage_ids": ["g"]}, {"qid": 2, "passage_ids": ["x", "h"]}],
+                              "two": [{"qid": 1, "passage_ids": ["x", "g"]}, {"qid": 2, "error": "timeout"}]})
+        self.assertIn("| one | 0 | 0.50 | 1.00 | 1.00 | - | 0.750 | - | - | - |", out)
+        self.assertIn("| two | 1 | 0.00 | 0.50 | 0.50 | - | 0.250 | - | - | - |", out)
+        self.assertIn("higher for 0 questions, lower for 2, and at the same place for 0", out)
+
+    def test_home_site_needs_sites(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.run_score([{"qid": 1, "passage_id": "g"}], {"one": []}, "--home-site", "iitd")
+
 
 PEER_A = "a" * 64
 PEER_B = "b" * 64
