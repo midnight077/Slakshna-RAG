@@ -30,6 +30,13 @@ generator = "ollama"        # "none" returns the retrieved passages without writ
 generator_model = "qwen2.5:1.5b"
 directory = true            # Serve and use the centroid directory, so "directory" mode works per query
 
+# Agentic RAG (POST /rag/agent): the language model plans several searches, reads what
+# came back, searches again for what is missing, and answers citing verified passages.
+# Every other [rag.agent] key has a default (see the README). This table must stay
+# below the last [rag] key: TOML puts every key under this header into the table.
+[rag.agent]
+enabled = true
+
 [discovery]
 mdns = true                 # Find other nodes on the same local network automatically
 dht = true                 # Internet-wide lookup; not needed on one local network

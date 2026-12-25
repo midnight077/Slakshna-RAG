@@ -238,6 +238,30 @@ curl localhost:8600/rerank -H 'content-type: application/json' \
 
 A node started with `spawn_sidecar = false` uses a sidecar started by hand like this. Without `--reranker-model`, that sidecar has no reranker, and the node's queries come back in similarity order with the flag `rerank_failed`. The reranker model is downloaded from Hugging Face the first time a sidecar loads it (about 90 MB for the default, about 440 MB for MedCPT).
 
+### 6.7 Ask with the agent
+
+One search is often not enough for a question whose evidence is spread over several documents or nodes: "Which country was the director of *Sinister* born in?" can only be finished once the director's name is known. `POST /rag/agent` runs a loop around the same verified search:
+
+1. **Plan:** the LLM splits the question into short search queries. The question itself is always searched too.
+2. **Search:** every query goes through the normal pipeline (section 3.3), so every peer passage is still proof-checked, re-scored and reranked.
+3. **Reflect:** the LLM reads the passages found so far and either stops or names what to search next. Steps 2 and 3 repeat within a budget.
+4. **Answer:** a short answer with numbered citations. The node accepts a citation only if it points at a passage the LLM was actually shown.
+
+```bash
+curl localhost:8545/rag/agent -H 'content-type: application/json' -d '{"question": "..."}'
+python3 scripts/agentic/ask.py --api http://localhost:8545 --question "..."     # the same, printed readably
+```
+
+It needs `[rag.agent] enabled = true` and `generator = "ollama"`. The response has `answer`, `explanation`, `citations`, the numbered `contexts`, why the loop `stopped`, and a full `trace` of every step. Each citation names the `endpoint_id` whose key signed the root the passage was proven against, the `root_version` and the passage's Merkle `leaf_hash`; its `node_id` and `source` are only what the holder claims.
+
+Optional request fields: `scope`, `retrieval`, `rerank`, `top_k` as in section 6.2; `per_query_k`, `answer_k`, `max_rounds` (these can only lower the node's settings); `"plan": false` to skip the plan; `"answer": false` to get the evidence only.
+
+Expect several LLM calls per question: tens of seconds with `qwen2.5:1.5b` on a CPU. A second request while one runs gets `429 agent_busy`.
+
+`scripts/agentic/` tests the loop against `/rag/query` on [HotpotQA](https://hotpotqa.github.io), with the two paragraphs each question needs placed on different nodes: `prepare_hotpotqa.py` builds the corpus, `run_eval.py` asks the questions, `score.py` prints the comparison. Each script's `--help` has an example.
+
+The plan / reflect / answer split, the reciprocal rank fusion of the searches and the tolerant JSON parsing follow the earlier Python agent on the `agentic-rag` branch.
+
 ## 7. Configuration
 
 A RAG node is an ordinary SLAKSHNA config with `[training] enabled = false` and a `[rag]` section. See `examples/rag-2node/node1.toml` for a complete, commented example. The most useful `[rag]` keys:
@@ -266,11 +290,24 @@ A RAG node is an ordinary SLAKSHNA config with `[training] enabled = false` and 
 
 `[network] allowed_peers` restricts which `EndpointId`s may query this node.
 
+The agent (section 6.7) has its own table, `[rag.agent]`. It must come **after the last `[rag]` key**, because TOML puts every key below a table header into that table. The most useful keys:
+
+| Key | Default | Meaning |
+| :-- | :-- | :-- |
+| `enabled` | `false` | Serve `POST /rag/agent` |
+| `model` | `""` (= `generator_model`) | Ollama model for the agent's steps |
+| `max_rounds`, `max_searches`, `max_llm_calls` | `3`, `8`, `6` | Budgets of one run |
+| `deadline_secs`, `step_timeout_secs` | `300`, `120` | Time limit of a run and of each LLM step; the first must be at least twice the second |
+| `answer_k`, `keep_question`, `keep_per_query` | `8`, `4`, `1` | Passages shown to the LLM; places kept for the question's own search; places kept for each other search |
+| `passage_chars`, `context_chars` | `1000`, `6000` | Characters per passage / per prompt. Ollama silently cuts a prompt longer than the model's context (often 4,096 tokens), so raise these with care |
+| `followups_to_peers` | `"filtered"` | Where queries written from the evidence may go: `"filtered"`, `"all"` or `"none"` (section 13) |
+
 ## 8. HTTP API
 
 | Route | What it does |
 | :-- | :-- |
 | `POST /rag/query` | Answer a question (section 6.2) |
+| `POST /rag/agent` | Answer a question in several searches, with checked citations (section 6.7) |
 | `POST /rag/ingest` | Add documents: `{"path": ...}` or `{"documents": [{"id", "text"}]}` |
 | `GET /rag/status` | Sidecar health, this node's signed root, the peer registry (roots, flags, evidence), directory state |
 | `GET /rag/debug/hello` | Fetch every peer's signed root now and check each signature |
@@ -290,6 +327,9 @@ cargo test --release directory_scale -- --ignored --nocapture
 # Legal RAG Bench conversion and scoring
 .venv-rag/bin/python -m unittest tests/test_rag_store.py tests/test_rag_merkle.py tests/test_rag_server.py \
         tests/test_rag_reranker.py tests/test_rag_embedder.py tests/test_tapestry.py
+
+# The agent's LLM steps (with a scripted fake model) and its test scripts
+.venv-rag/bin/python -m unittest tests/test_rag_agent.py tests/test_agentic_scripts.py
 ```
 
 `tests/fixtures/merkle_vectors.json` is checked by **both** the Python and the Rust tests, so the two languages can't drift apart on the exact bytes they hash. Regenerate it with `scripts/rag_merkle_vectors.py` only when the format changes on purpose.
@@ -353,6 +393,9 @@ rag_engine.py              sidecar entry point: `ingest` and `serve`
 rag/                       loaders, chunking, embedder, FAISS store, k-means, Merkle tree, HTTP server, Ollama generator, rerankers (cross-encoder, Qwen3)
 requirements-rag.txt       sidecar dependencies
 src/rag/mod.rs             RagService: query pipeline, merging, reranking, own signed root
+src/rag/agent.rs           the agent loop behind POST /rag/agent: budgets, trace, citation checks
+src/rag/evidence.rs        the agent's query clean-up, evidence pool and copied-text check
+rag/agent.py               the agent's prompts and LLM steps (plan, reflect, answer)
 src/rag/sidecar.rs         starts the sidecar and talks to it over local HTTP
 src/rag/protocol.rs        the /slakshna/rag/2 peer protocol (both sides)
 src/rag/retrieval.rs       two_round / flat / directory pipelines and every check on peer data
@@ -367,6 +410,7 @@ examples/rag-2node/        two-node RAG configs
 corpus/                    two-node test corpus and 15 questions
 scripts/rag_*.py           corpus builder, config generator, question runner, Merkle test vectors
 scripts/m9/                Slakshna vs Flower FedRAG evaluation
+scripts/agentic/           agent vs one-shot RAG on HotpotQA, evidence split over nodes
 scripts/tapestry/          one-node retrieval test on Legal RAG Bench
 examples/tapestry/         its node config
 tests/test_rag_*.py        sidecar tests; tests/fixtures/merkle_vectors.json shared with Rust
@@ -383,6 +427,8 @@ The proofs bind a peer to **what it committed**, not to whether that content is 
 - **First contact.** The first root seen from a peer is accepted as is, and the peer registry is kept in memory, so it is lost on restart.
 - **Privacy.** Peers see the raw question. Centroids reveal a node's topics, which is why `directory` is off by default. Chunks travel as plain text inside the encrypted QUIC connection.
 - **Flags are recorded, not acted on.** Apart from equivocation, a flagged peer is still asked next time; turning flags into trust scores is future work.
+- **The agent's follow-up queries.** They are written from the evidence, which can include this node's own documents, and go to peers. `followups_to_peers = "filtered"` keeps back a query that is long or repeats six words in a row from a local passage. Short queries, such as a name found in a local passage, still go out; use `"none"` to keep every follow-up local.
+- **Prompt injection.** The agent marks passages as untrusted and escapes them, but a small model can still obey instructions planted in a document that a peer committed to. The damage is limited to a wrong answer and wasted searches.
 - **Membership.** A node queries the peers it knows (gossip neighbours plus remembered and listed peers). Very large federations will need a proper membership mechanism.
 
 ---

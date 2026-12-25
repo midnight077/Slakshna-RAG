@@ -97,7 +97,7 @@ impl MeshNetwork {
                 targets.push(id);
             }
         }
-        Some(crate::rag::PeerLink { endpoint, targets })
+        Some(crate::rag::PeerLink { endpoint, targets, ignore_stale: false })
     }
 
     /// This node's Iroh EndpointId, once the endpoint has been bound.

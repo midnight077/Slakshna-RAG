@@ -279,8 +279,9 @@ impl RagService {
     }
 
     /// The peers to ask, and results for the ones skipped: down for a while
-    /// (`skipped_stale`), or caught equivocating (`refused`).
-    fn split_targets(&self, link: &PeerLink) -> (Vec<EndpointId>, Vec<PeerResult>) {
+    /// (`skipped_stale`), or caught equivocating (`refused`). A link with
+    /// `ignore_stale` asks every target that is not refused.
+    pub(crate) fn split_targets(&self, link: &PeerLink) -> (Vec<EndpointId>, Vec<PeerResult>) {
         let registry = self.registry();
         let now = Instant::now();
         let stale = Duration::from_secs(self.config.peer_stale_secs);
@@ -293,13 +294,38 @@ impl RagService {
                 let mut result = PeerResult::new(*peer, "refused");
                 result.flags.push(FLAG_EQUIVOCATION.to_string());
                 skipped.push(result);
-            } else if registry.should_ask(peer, now, stale) {
+            } else if link.ignore_stale || registry.should_ask(peer, now, stale) {
                 asked.push(*peer);
             } else {
                 skipped.push(PeerResult::new(*peer, "skipped_stale"));
             }
         }
         (asked, skipped)
+    }
+
+    /// The peers a query over `link` would ask right now: every target that
+    /// is neither down lately nor caught equivocating.
+    ///
+    /// The agent calls this once at the start of a run and pins the answer
+    /// (a link with `ignore_stale = true`), so every search of the run asks
+    /// the same peers even if one of them times out in between.
+    pub fn peers_to_ask(&self, link: &PeerLink) -> Vec<EndpointId> {
+        self.split_targets(link).0
+    }
+
+    /// Those of `peers` caught equivocating (sending two different roots
+    /// under one version); their chunks must not be used.
+    pub fn refused_peers(&self, peers: &[EndpointId]) -> Vec<EndpointId> {
+        let registry = self.registry();
+        peers
+            .iter()
+            .filter(|peer| {
+                registry
+                    .get(peer)
+                    .is_some_and(|entry| entry.has_flag(FLAG_EQUIVOCATION))
+            })
+            .copied()
+            .collect()
     }
 
     /// Send one request with a timeout and record in the registry whether the peer answered.
@@ -572,6 +598,9 @@ impl RagService {
         self.take_checked(state, checked);
     }
 
+    /// Keep a peer's checked chunks. Every peer pipeline (two_round round 2,
+    /// flat, directory mode) ends here, so this is where each chunk is tagged
+    /// with the key and root version its proof was checked against.
     fn take_checked(&self, state: &mut PeerState, checked: CheckedChunks) {
         state.answered = true;
         state.result.rejected_chunks += checked.rejected;
@@ -579,6 +608,11 @@ impl RagService {
             self.raise(state, FLAG_BAD_CHUNK_PROOF);
         }
         state.chunks = checked.kept;
+        let endpoint_id = state.peer.to_string();
+        for chunk in &mut state.chunks {
+            chunk.endpoint_id = Some(endpoint_id.clone());
+            chunk.root_version = Some(state.root_version);
+        }
         if self.config.require_prior_root {
             let before = state.chunks.len();
             state
@@ -1188,6 +1222,72 @@ mod tests {
         assert_eq!(chunks[1].claimed_score, Some(0.9));
         assert!(chunks[0].flags.is_empty());
         assert_eq!(chunks[1].flags, vec![FLAG_SCORE_MISMATCH.to_string()]);
+    }
+
+    /// A service with default settings whose sidecar is never contacted.
+    fn service() -> RagService {
+        // reqwest needs a crypto provider before any client is made.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        RagService::new(
+            crate::config::RagConfig::default(),
+            crate::rag::sidecar::SidecarClient::new(9),
+            "asker".to_string(),
+            iroh::SecretKey::from_bytes(&[9; 32]),
+        )
+    }
+
+    #[test]
+    fn checked_peer_chunks_carry_the_key_and_root_they_were_proven_against() {
+        let (chunks, roots) = fixture_chunks();
+        let service = service();
+        let mut state = PeerState::new(peer(1));
+        state.root_version = 9;
+        let checked = check_chunks(chunks, &roots, 10, false, true, "peer");
+        service.take_checked(&mut state, checked);
+        assert_eq!(state.chunks.len(), 6);
+        let expected = peer(1).to_string();
+        for chunk in &state.chunks {
+            assert_eq!(chunk.endpoint_id.as_deref(), Some(expected.as_str()));
+            assert_eq!(chunk.root_version, Some(9));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_link_asks_peers_that_were_down_but_never_equivocators() {
+        let service = service();
+        // A local-only endpoint: no address lookup, no relay.
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .clear_address_lookup()
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let (up, down, liar) = (peer(1), peer(2), peer(3));
+        {
+            let mut registry = service.registry();
+            let now = Instant::now();
+            registry.record_ok(up, now);
+            registry.record_failure(down, "request timed out".to_string(), now);
+            registry.add_flag(liar, FLAG_EQUIVOCATION);
+        }
+        let mut link = PeerLink {
+            endpoint,
+            targets: vec![up, down, liar],
+            ignore_stale: false,
+        };
+        assert_eq!(service.peers_to_ask(&link), vec![up]);
+        let (_, skipped) = service.split_targets(&link);
+        let statuses: Vec<&str> = skipped.iter().map(|r| r.status.as_str()).collect();
+        assert_eq!(statuses, vec!["skipped_stale", "refused"]);
+
+        link.ignore_stale = true;
+        assert_eq!(service.peers_to_ask(&link), vec![up, down]);
+        let (_, skipped) = service.split_targets(&link);
+        let statuses: Vec<&str> = skipped.iter().map(|r| r.status.as_str()).collect();
+        assert_eq!(statuses, vec!["refused"]);
+        assert_eq!(service.refused_peers(&link.targets), vec![liar]);
     }
 
     #[test]

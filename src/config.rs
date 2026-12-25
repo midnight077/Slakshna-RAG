@@ -329,6 +329,176 @@ pub struct RagConfig {
     /// How many of the best pooled chunks (by similarity) the reranker scores.
     #[serde(default = "default_rerank_candidates")]
     pub rerank_candidates: usize,
+    /// Agentic RAG (`POST /rag/agent`), the `[rag.agent]` table. Off by default.
+    #[serde(default)]
+    pub agent: AgentConfig,
+}
+
+/// Where an agent's follow-up queries may be sent. Follow-ups are written
+/// from the evidence found so far, which can include this node's own private
+/// passages, so sending them to peers could leak that text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowupsToPeers {
+    /// To peers only if short enough and not copying a run of words from a
+    /// local passage; otherwise the local index only.
+    #[default]
+    Filtered,
+    /// Always to the peers the question went to.
+    All,
+    /// Never: follow-ups search the local index only.
+    None,
+}
+
+/// Agentic RAG settings, the `[rag.agent]` table. Every key is optional.
+///
+/// In a config file this table must come after the last `[rag]` key: TOML
+/// puts every key below a `[rag.agent]` header into this table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Serve `POST /rag/agent`. Needs `rag.generator = "ollama"`.
+    pub enabled: bool,
+    /// Ollama model for the agent's steps; empty = `rag.generator_model`.
+    pub model: String,
+    /// Search rounds per run, round 1 included (1..=10).
+    pub max_rounds: usize,
+    /// Planned queries kept in round 1 (0..=10; 0 = never plan).
+    pub max_sub_queries: usize,
+    /// New queries kept per reflection (1..=10).
+    pub max_followups: usize,
+    /// Searches per run, the question's own included (failed ones count).
+    pub max_searches: usize,
+    /// Calls to the language model per run, the answer's retry included.
+    pub max_llm_calls: usize,
+    /// Hard limit for one run, in seconds (at least twice
+    /// `step_timeout_secs`: one step's worth for the plan, one kept back for
+    /// the answer).
+    pub deadline_secs: u64,
+    /// Limit for each language-model step, in seconds (at least 5); also the
+    /// time kept back for the answer.
+    pub step_timeout_secs: u64,
+    /// Runs at once; one more gets `429 agent_busy`.
+    pub max_concurrent_runs: usize,
+    /// Searches running at once within one run.
+    pub search_concurrency: usize,
+    /// Passages kept per search (that search's `final_k`, 1..=50).
+    pub per_query_k: usize,
+    /// Pool places kept for the question's own search (0..=`answer_k`).
+    pub keep_question: usize,
+    /// Pool places for the top passages of every other search.
+    pub keep_per_query: usize,
+    /// Passages in the evidence pool shown to reflect and answer (1..=50).
+    pub answer_k: usize,
+    /// Characters of one passage put in a prompt (at least 100).
+    pub passage_chars: usize,
+    /// Characters of passage text per prompt (at least `passage_chars`).
+    pub context_chars: usize,
+    /// Longest search query kept, in characters (at least 20).
+    pub max_query_chars: usize,
+    /// Longest follow-up sent to peers under `"filtered"` (at least 20).
+    pub peer_query_chars: usize,
+    /// Under `"filtered"`, a follow-up repeating this many consecutive words
+    /// of a local passage stays local (at least 2).
+    pub leak_run_words: usize,
+    /// Where follow-up queries may go: "filtered", "all" or "none".
+    pub followups_to_peers: FollowupsToPeers,
+    /// Token limits per step (each at least 16).
+    pub plan_tokens: u32,
+    pub reflect_tokens: u32,
+    pub answer_tokens: u32,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        AgentConfig {
+            enabled: false,
+            model: String::new(),
+            max_rounds: 3,
+            max_sub_queries: 3,
+            max_followups: 2,
+            max_searches: 8,
+            max_llm_calls: 6,
+            deadline_secs: 300,
+            step_timeout_secs: 120,
+            max_concurrent_runs: 1,
+            search_concurrency: 2,
+            per_query_k: 8,
+            keep_question: 4,
+            keep_per_query: 1,
+            answer_k: 8,
+            passage_chars: 1000,
+            context_chars: 6000,
+            max_query_chars: 300,
+            peer_query_chars: 120,
+            leak_run_words: 6,
+            followups_to_peers: FollowupsToPeers::Filtered,
+            plan_tokens: 256,
+            reflect_tokens: 256,
+            answer_tokens: 384,
+        }
+    }
+}
+
+impl AgentConfig {
+    /// Check the settings. Only called when the agent is enabled, so a
+    /// switched-off table never stops a node from starting.
+    fn validate(&self, generator: &str) -> Result<(), BoxError> {
+        if generator != "ollama" {
+            return Err("rag.agent.enabled = true needs rag.generator = \"ollama\"".into());
+        }
+        let in_range = |name: &str, value: usize, low: usize, high: usize| -> Result<(), BoxError> {
+            if value < low || value > high {
+                return Err(format!("rag.agent.{} must be between {} and {}", name, low, high).into());
+            }
+            Ok(())
+        };
+        let at_least = |name: &str, value: u64, low: u64| -> Result<(), BoxError> {
+            if value < low {
+                return Err(format!("rag.agent.{} must be at least {}", name, low).into());
+            }
+            Ok(())
+        };
+        in_range("max_rounds", self.max_rounds, 1, 10)?;
+        in_range("max_sub_queries", self.max_sub_queries, 0, 10)?;
+        in_range("max_followups", self.max_followups, 1, 10)?;
+        // The upper bounds below match what the sidecar accepts (rag/server.py),
+        // so a config the node starts with never makes every step fail there.
+        in_range("max_searches", self.max_searches, 1, 100)?;
+        in_range("max_llm_calls", self.max_llm_calls, 1, 100)?;
+        in_range("step_timeout_secs", self.step_timeout_secs as usize, 5, 3600)?;
+        if self.model.chars().count() > 200 {
+            return Err("rag.agent.model must be at most 200 characters".into());
+        }
+        // The answer step keeps step_timeout_secs of the deadline for itself,
+        // so a shorter deadline leaves the plan step less than one step's
+        // time, and none at all when the two are close (it is then skipped).
+        if self.deadline_secs < self.step_timeout_secs.saturating_mul(2) {
+            return Err(format!(
+                "rag.agent.deadline_secs ({}) must be at least 2 x rag.agent.step_timeout_secs ({}): \
+                 the answer step keeps step_timeout_secs back, so a shorter deadline cuts short \
+                 or skips the plan step",
+                self.deadline_secs, self.step_timeout_secs
+            ).into());
+        }
+        at_least("max_concurrent_runs", self.max_concurrent_runs as u64, 1)?;
+        at_least("search_concurrency", self.search_concurrency as u64, 1)?;
+        in_range("per_query_k", self.per_query_k, 1, 50)?;
+        in_range("answer_k", self.answer_k, 1, 50)?;
+        in_range("keep_question", self.keep_question, 0, self.answer_k)?;
+        in_range("passage_chars", self.passage_chars, 100, 100_000)?;
+        if self.context_chars < self.passage_chars {
+            return Err("rag.agent.context_chars must be at least rag.agent.passage_chars".into());
+        }
+        in_range("context_chars", self.context_chars, 100, 1_000_000)?;
+        in_range("max_query_chars", self.max_query_chars, 20, 10_000)?;
+        at_least("peer_query_chars", self.peer_query_chars as u64, 20)?;
+        at_least("leak_run_words", self.leak_run_words as u64, 2)?;
+        in_range("plan_tokens", self.plan_tokens as usize, 16, 8192)?;
+        in_range("reflect_tokens", self.reflect_tokens as usize, 16, 8192)?;
+        in_range("answer_tokens", self.answer_tokens as usize, 16, 8192)?;
+        Ok(())
+    }
 }
 
 fn default_sidecar_port() -> u16 { 8600 }
@@ -387,6 +557,7 @@ impl Default for RagConfig {
             rerank: true,
             reranker_model: default_reranker_model(),
             rerank_candidates: default_rerank_candidates(),
+            agent: AgentConfig::default(),
         }
     }
 }
@@ -455,6 +626,9 @@ impl Config {
         if rag.rerank_candidates == 0 {
             return Err("rag.rerank_candidates must be positive".into());
         }
+        if rag.agent.enabled {
+            rag.agent.validate(&rag.generator)?;
+        }
         Ok(config)
     }
 
@@ -462,5 +636,69 @@ impl Config {
         let content = toml::to_string_pretty(self)?;
         fs::write(path, content)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(deadline_secs: u64, step_timeout_secs: u64) -> AgentConfig {
+        AgentConfig { enabled: true, deadline_secs, step_timeout_secs, ..Default::default() }
+    }
+
+    #[test]
+    fn the_agent_deadline_must_hold_two_step_timeouts() {
+        // The defaults (300 s and 120 s) and exactly twice are fine.
+        assert!(AgentConfig::default().validate("ollama").is_ok());
+        assert!(agent(240, 120).validate("ollama").is_ok());
+        assert!(agent(10, 5).validate("ollama").is_ok());
+
+        // One second short, or a deadline equal to one step, is refused
+        // with a message that names both keys.
+        for (deadline, step) in [(239, 120), (120, 120), (9, 5)] {
+            let error = agent(deadline, step).validate("ollama").unwrap_err().to_string();
+            assert!(
+                error.contains("rag.agent.deadline_secs") && error.contains("2 x rag.agent.step_timeout_secs"),
+                "{}",
+                error
+            );
+            assert!(error.contains(&format!("({})", deadline)) && error.contains(&format!("({})", step)), "{}", error);
+            assert!(!error.contains("  ") && !error.contains('\r') && !error.contains('\n'), "{:?}", error);
+        }
+
+        // Twice a huge step timeout does not wrap round to a small number.
+        assert!(agent(100, u64::MAX / 2 + 1).validate("ollama").is_err());
+    }
+
+    #[test]
+    fn agent_limits_match_what_the_sidecar_accepts() {
+        // Anything above the sidecar's own limits would make every step fail
+        // there with a 422, so the node refuses it at startup instead.
+        let too_big = [
+            ("step_timeout_secs", AgentConfig { step_timeout_secs: 3601, deadline_secs: 8000, ..agent(300, 120) }),
+            ("answer_tokens", AgentConfig { answer_tokens: 8193, ..agent(300, 120) }),
+            ("max_query_chars", AgentConfig { max_query_chars: 10_001, ..agent(300, 120) }),
+            ("passage_chars", AgentConfig { passage_chars: 100_001, context_chars: 200_000, ..agent(300, 120) }),
+            ("context_chars", AgentConfig { context_chars: 1_000_001, ..agent(300, 120) }),
+            ("max_searches", AgentConfig { max_searches: 101, ..agent(300, 120) }),
+            ("model", AgentConfig { model: "m".repeat(201), ..agent(300, 120) }),
+        ];
+        for (key, config) in too_big {
+            let error = config.validate("ollama").unwrap_err().to_string();
+            assert!(error.contains(&format!("rag.agent.{}", key)), "{}: {}", key, error);
+        }
+        // The largest allowed values still pass.
+        let largest = AgentConfig {
+            step_timeout_secs: 3600,
+            deadline_secs: 7200,
+            answer_tokens: 8192,
+            max_query_chars: 10_000,
+            passage_chars: 100_000,
+            context_chars: 1_000_000,
+            max_searches: 100,
+            ..agent(300, 120)
+        };
+        assert!(largest.validate("ollama").is_ok());
     }
 }

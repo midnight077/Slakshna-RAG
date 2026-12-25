@@ -117,9 +117,11 @@ class SidecarRouteTests(unittest.TestCase):
         self.post("/search_clusters", {"query": "mars", "root_version": self.store.version,
                                        "clusters": [99], "per_cluster": 1}, status=400)
 
-    def test_retrieve_is_unchanged_without_proofs(self):
+    def test_retrieve_without_proofs_keeps_its_chunks_and_says_the_version(self):
         result = self.post("/retrieve", {"query": "moon", "top_k": 3})
-        self.assertEqual(set(result), {"chunks", "embedding_model", "retrieve_ms"})
+        # The version lets the node tag local chunks with the root they belong to.
+        self.assertEqual(set(result), {"chunks", "embedding_model", "retrieve_ms", "root_version"})
+        self.assertEqual(result["root_version"], self.store.version)
         self.assertEqual(set(result["chunks"][0]), {"chunk_id", "source", "text", "score"})
 
     def test_retrieve_with_proofs(self):

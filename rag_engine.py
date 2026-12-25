@@ -76,10 +76,19 @@ def cmd_serve(args):
 
         print(f"Loading reranker {args.reranker_model}...", file=sys.stderr)
         reranker = make_reranker(args.reranker_model)
+    # The agent's steps (POST /agent/*) use the same Ollama model as the answers,
+    # so they share one loaded copy of it; with --generator none they are off.
+    agent_llm = None
+    if args.generator == "ollama":
+        from rag.agent import OllamaAgentLLM
+
+        agent_llm = OllamaAgentLLM(args.generator_url, args.generator_model)
     print(f"Index holds {store.num_chunks} chunks in {describe_commitment(store)}; "
           f"generator: {generator.name} "
-          f"({generator.model}); reranker: {args.reranker_model or 'none'}.", file=sys.stderr)
-    uvicorn.run(create_app(store, generator, reranker), host="127.0.0.1", port=args.port, log_level="warning")
+          f"({generator.model}); reranker: {args.reranker_model or 'none'}; "
+          f"agent steps: {'on' if agent_llm else 'off'}.", file=sys.stderr)
+    uvicorn.run(create_app(store, generator, reranker, agent_llm), host="127.0.0.1", port=args.port,
+                log_level="warning")
 
 
 def main():

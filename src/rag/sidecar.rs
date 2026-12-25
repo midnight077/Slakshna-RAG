@@ -21,6 +21,10 @@ const RERANK_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Deserialize)]
 pub struct RetrieveResponse {
     pub chunks: Vec<Chunk>,
+    /// The index version the chunks were read from (older sidecars do not
+    /// send it).
+    #[serde(default)]
+    pub root_version: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +61,168 @@ pub enum ClusterSearch {
     Found(ProvenChunks),
     /// The asker's version is not current; this is the commitment that is.
     StaleRoot(Commitment),
+}
+
+/// One passage as an agent step sees it: its number in the pool, the label
+/// the node gave its holder ("local", "peer-1", …), and its text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AgentPassage {
+    pub n: usize,
+    pub label: String,
+    pub text: String,
+}
+
+/// Body of `POST /agent/plan`: split the question into search queries.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanRequest {
+    pub question: String,
+    pub max_queries: usize,
+    pub max_query_chars: usize,
+    /// Ollama model; none = the sidecar's generator model.
+    pub model: Option<String>,
+    pub max_tokens: u32,
+    /// The sidecar's whole handling of the request must fit in this.
+    pub timeout_secs: f64,
+}
+
+/// Body of `POST /agent/reflect`: is the evidence enough, and if not, what next?
+#[derive(Debug, Clone, Serialize)]
+pub struct ReflectRequest {
+    pub question: String,
+    pub passages: Vec<AgentPassage>,
+    /// Queries already searched in this run.
+    pub searched: Vec<String>,
+    pub max_queries: usize,
+    pub max_query_chars: usize,
+    pub passage_chars: usize,
+    pub context_chars: usize,
+    pub model: Option<String>,
+    pub max_tokens: u32,
+    pub timeout_secs: f64,
+}
+
+/// Body of `POST /agent/answer`: write the answer, citing passage numbers.
+#[derive(Debug, Clone, Serialize)]
+pub struct AnswerRequest {
+    pub question: String,
+    pub passages: Vec<AgentPassage>,
+    pub passage_chars: usize,
+    pub context_chars: usize,
+    pub model: Option<String>,
+    pub max_tokens: u32,
+    pub timeout_secs: f64,
+    /// 1 or 2: whether the sidecar may make the schema-free second try when
+    /// the JSON answer is unusable. Every try is a model call, so the node
+    /// sends 1 when its call budget has only one left.
+    pub max_attempts: u32,
+}
+
+/// Fields every agent-step reply carries that the node reads. When `ok` is
+/// false the step's content fields must not be read; `error` and `raw` say
+/// what went wrong. Other fields (`llm_ms`, `model`, anything new) are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StepCommon {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// The model's reply, cut to 2,000 characters.
+    #[serde(default)]
+    pub raw: String,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+/// Reply of `POST /agent/plan`. An older sidecar sent a `reasoning` field
+/// and no `type`; `reasoning` is ignored like any other unknown field.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PlanReply {
+    #[serde(flatten)]
+    pub common: StepCommon,
+    /// What kind of question the model thinks it is: "bridge" (one fact
+    /// leads to the next), "comparison" or "other". None when not sent.
+    #[serde(default, rename = "type")]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub sub_queries: Vec<String>,
+}
+
+/// Reply of `POST /agent/reflect`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReflectReply {
+    #[serde(flatten)]
+    pub common: StepCommon,
+    /// A short answer to what the passages settle so far, written before
+    /// the decision. None when not sent (an older sidecar).
+    #[serde(default)]
+    pub found: Option<String>,
+    #[serde(default)]
+    pub sufficient: bool,
+    #[serde(default)]
+    pub next_queries: Vec<String>,
+    #[serde(default)]
+    pub missing: String,
+    /// Passage numbers actually placed in the prompt.
+    #[serde(default)]
+    pub shown: Vec<usize>,
+}
+
+/// Reply of `POST /agent/answer`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AnswerReply {
+    #[serde(flatten)]
+    pub common: StepCommon,
+    #[serde(default)]
+    pub answer: String,
+    /// Passage numbers the answer says it used; the node checks each one.
+    #[serde(default)]
+    pub citations: Vec<i64>,
+    #[serde(default)]
+    pub explanation: String,
+    /// Passage numbers actually placed in the prompt.
+    #[serde(default)]
+    pub shown: Vec<usize>,
+    /// "structured", or "free_text" when the JSON answer was unusable and a
+    /// second, schema-free try was used.
+    #[serde(default)]
+    pub mode: String,
+    /// Calls to the language model this step made (1 or 2).
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+/// An agent step that got no usable reply: the sidecar was unreachable,
+/// timed out, answered with an HTTP error, or sent unreadable JSON.
+///
+/// `route` and `status` are safe to log. `detail` may hold the sidecar's own
+/// error text, so it belongs only in the trace returned to the asker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentStepError {
+    pub route: &'static str,
+    /// The HTTP status, if a reply arrived.
+    pub status: Option<u16>,
+    pub detail: String,
+}
+
+impl std::fmt::Display for AgentStepError {
+    /// Route and status only, never `detail`, so printing it cannot leak text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(f, "RAG sidecar {} returned HTTP {}", self.route, status),
+            None => write!(f, "RAG sidecar {} gave no reply", self.route),
+        }
+    }
+}
+
+impl std::error::Error for AgentStepError {}
+
+/// Keep at most `max_chars` characters (not bytes) of `text`.
+pub fn cut_chars(text: String, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => text[..end].to_string(),
+        None => text,
+    }
 }
 
 /// Decode a sidecar reply, turning an HTTP error status into an error.
@@ -250,6 +416,59 @@ impl SidecarClient {
     pub async fn ingest(&self, body: &serde_json::Value) -> Result<serde_json::Value, BoxError> {
         self.post("/ingest", body, INGEST_TIMEOUT).await
     }
+
+    /// The agent's plan step: search queries for a question.
+    pub async fn agent_plan(&self, request: &PlanRequest) -> Result<PlanReply, AgentStepError> {
+        self.agent_step("/agent/plan", request, request.timeout_secs).await
+    }
+
+    /// The agent's reflect step: whether the passages answer the question,
+    /// and which queries to search next if not.
+    pub async fn agent_reflect(&self, request: &ReflectRequest) -> Result<ReflectReply, AgentStepError> {
+        self.agent_step("/agent/reflect", request, request.timeout_secs).await
+    }
+
+    /// The agent's answer step: an answer citing numbered passages.
+    pub async fn agent_answer(&self, request: &AnswerRequest) -> Result<AnswerReply, AgentStepError> {
+        self.agent_step("/agent/answer", request, request.timeout_secs).await
+    }
+
+    /// Send one agent step. The HTTP timeout is the step's own `timeout_secs`
+    /// plus 5 s, so the sidecar gets the chance to report its own timeout.
+    async fn agent_step<B: Serialize, R: DeserializeOwned>(
+        &self,
+        route: &'static str,
+        body: &B,
+        timeout_secs: f64,
+    ) -> Result<R, AgentStepError> {
+        let fail = |status: Option<u16>, detail: String| AgentStepError {
+            route,
+            status,
+            detail: cut_chars(detail, 2000),
+        };
+        let seconds = if timeout_secs.is_finite() { timeout_secs.clamp(0.0, 86_400.0) } else { 0.0 };
+        let response = self
+            .http
+            .post(format!("{}{}", self.base_url, route))
+            .json(body)
+            .timeout(Duration::from_secs_f64(seconds + 5.0))
+            .send()
+            .await
+            .map_err(|e| {
+                let detail = if e.is_timeout() { "timed out".to_string() } else { format!("unreachable: {}", e) };
+                fail(None, detail)
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            return Err(fail(Some(status.as_u16()), detail));
+        }
+        // Read the body under the same timeout as the request.
+        response
+            .json::<R>()
+            .await
+            .map_err(|e| fail(Some(status.as_u16()), format!("unreadable reply: {}", e)))
+    }
 }
 
 /// Launch `rag_engine.py serve` for this node and wait until it answers.
@@ -300,5 +519,49 @@ pub async fn spawn_sidecar(
             return Err("RAG sidecar did not become ready in time".into());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_replies_are_read_with_or_without_a_type() {
+        let current: PlanReply = serde_json::from_str(
+            r#"{"ok": true, "type": "bridge", "sub_queries": ["Halden Bridge architect"], "llm_ms": 3.0}"#,
+        ).unwrap();
+        assert_eq!(current.plan_type.as_deref(), Some("bridge"));
+        assert_eq!(current.sub_queries, vec!["Halden Bridge architect".to_string()]);
+
+        // An older sidecar: `reasoning` and no `type`.
+        let older: PlanReply =
+            serde_json::from_str(r#"{"ok": true, "sub_queries": ["q"], "reasoning": "two hops"}"#).unwrap();
+        assert_eq!(older.plan_type, None);
+        assert_eq!(older.sub_queries, vec!["q".to_string()]);
+
+        // Both at once, and a null type.
+        let both: PlanReply = serde_json::from_str(
+            r#"{"ok": true, "type": "comparison", "reasoning": "two items", "sub_queries": []}"#,
+        ).unwrap();
+        assert_eq!(both.plan_type.as_deref(), Some("comparison"));
+        let null: PlanReply = serde_json::from_str(r#"{"ok": false, "type": null, "sub_queries": []}"#).unwrap();
+        assert_eq!(null.plan_type, None);
+    }
+
+    #[test]
+    fn reflect_replies_are_read_with_or_without_found() {
+        let current: ReflectReply = serde_json::from_str(
+            r#"{"ok": true, "found": "Mira Okafor designed it", "sufficient": false,
+                "next_queries": ["Mira Okafor birth year"], "missing": "her birth year", "shown": [1, 2]}"#,
+        ).unwrap();
+        assert_eq!(current.found.as_deref(), Some("Mira Okafor designed it"));
+        assert!(!current.sufficient);
+        assert_eq!(current.shown, vec![1, 2]);
+
+        let older: ReflectReply =
+            serde_json::from_str(r#"{"ok": true, "sufficient": true, "next_queries": [], "missing": ""}"#).unwrap();
+        assert_eq!(older.found, None);
+        assert!(older.sufficient);
     }
 }

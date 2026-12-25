@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::state::State;
 use crate::network::Network;
 use crate::rag::{ QueryRequest, RagService };
+use crate::rag::agent::AgentRequest;
 use axum::{
     extract::{ Path, State as AxumState, WebSocketUpgrade, ws::{ WebSocket, Message } },
     http::StatusCode,
@@ -53,6 +54,7 @@ pub async fn start_api_server(
         .route("/peers", get(get_peers))
         .route("/ws", get(ws_handler))
         .route("/rag/query", post(rag_query))
+        .route("/rag/agent", post(rag_agent))
         .route("/rag/ingest", post(rag_ingest))
         .route("/rag/status", get(rag_status))
         .route("/rag/debug/hello", get(rag_debug_hello))
@@ -87,6 +89,7 @@ async fn index() -> impl IntoResponse {
             },
             "rag": {
                 "query": "POST /rag/query",
+                "agent": "POST /rag/agent",
                 "ingest": "POST /rag/ingest",
                 "status": "GET /rag/status"
             }
@@ -288,6 +291,23 @@ async fn rag_query(
     }
 }
 
+/// Answer a question with the agent loop: plan searches, search, reflect,
+/// search again for what is missing, and answer with checked citations.
+async fn rag_agent(
+    AxumState(state): AxumState<SharedState>,
+    Json(request): Json<AgentRequest>
+) -> impl IntoResponse {
+    let Some(rag) = &state.rag else { return rag_disabled() };
+    let link = state.network.read().await.rag_link().await;
+    match rag.agent(request, link).await {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => {
+            let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY);
+            rag_error(status, e.code(), e.to_string())
+        }
+    }
+}
+
 /// Add documents to this node's index. The body is passed to the sidecar as is:
 /// `{"path": "..."}` or `{"documents": [{"id": "...", "text": "..."}]}`.
 async fn rag_ingest(
@@ -326,7 +346,8 @@ async fn rag_status(AxumState(state): AxumState<SharedState>) -> impl IntoRespon
             "top_k": rag.config.top_k,
             "final_k": rag.config.final_k,
             "rerank": rag.config.rerank,
-            "rerank_candidates": rag.config.rerank_candidates
+            "rerank_candidates": rag.config.rerank_candidates,
+            "agent": rag.config.agent
         })).into_response(),
         Err(e) => rag_error(StatusCode::BAD_GATEWAY, "rag_failed", e.to_string()),
     }
