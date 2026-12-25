@@ -462,15 +462,14 @@ impl RagService {
         let endpoint_id = self.endpoint_id();
         // Tag local passages with the index version they were read from. If
         // the sidecar is ahead of the root we last signed (an ingest that
-        // bypassed the node), sign again first, so the version we report is
-        // one we actually signed.
-        let root_version = match found.root_version {
-            Some(version) => {
-                self.ensure_root_version(version).await;
-                Some(version)
-            }
-            None => self.own_root().await.map(|root| root.version),
-        };
+        // bypassed the node), sign again first. A version we could not sign
+        // is left out: no root of ours vouches for those passages.
+        if let Some(version) = found.root_version {
+            self.ensure_root_version(version).await;
+        }
+        let root_version = self.own_root().await
+            .map(|root| root.version)
+            .filter(|signed| found.root_version.is_none_or(|read| read == *signed));
         for chunk in &mut chunks {
             chunk.node_id = Some(self.node_id.clone());
             chunk.verification = Some(retrieval::LOCAL.to_string());
@@ -850,7 +849,14 @@ mod tests {
                 } else {
                     vec![chunk("doc-a#0", "a.txt", FILM, 0.8), chunk("doc-b#0", "b.txt", WOOD, 0.5)]
                 };
-                serde_json::json!({ "embedding_model": "fake-embedder", "chunks": chunks, "retrieve_ms": 1.0 })
+                let mut reply =
+                    serde_json::json!({ "embedding_model": "fake-embedder", "chunks": chunks, "retrieve_ms": 1.0 });
+                // "read at N" makes the sidecar say it read version N; without
+                // it the reply is that of an older sidecar, which says nothing.
+                if let Some((_, version)) = query.split_once("read at ") {
+                    reply["root_version"] = version.parse::<u64>().unwrap().into();
+                }
+                reply
             }
             // Prefers the passage about Ed Wood, so reranking visibly changes the order.
             "/rerank" => {
@@ -964,6 +970,48 @@ mod tests {
         let generate = body_of(&log, "/generate");
         assert_eq!(generate["query"], "Who directed Sinister?");
         assert_eq!(generate["chunks"][0]["chunk_id"], "doc-b#0");
+    }
+
+    #[tokio::test]
+    async fn local_passages_carry_only_a_root_version_this_node_signed() {
+        let (service, log) = fake_service().await; // signed: version 3
+        let versions = |chunks: &[Chunk]| chunks.iter().map(|c| c.root_version).collect::<Vec<_>>();
+        let chunks = service.retrieve_local("read at 3", 2).await.unwrap();
+        assert_eq!(versions(&chunks), vec![Some(3), Some(3)]);
+        assert_eq!(paths(&log), vec!["/commitment", "/retrieve"]); // nothing to sign again
+
+        // The index moved to version 4 but the commitment still says 3: the
+        // node tries to sign again, cannot, and reports no version.
+        let chunks = service.retrieve_local("read at 4", 2).await.unwrap();
+        assert_eq!(versions(&chunks), vec![None, None]);
+        assert_eq!(paths(&log)[2..], ["/retrieve", "/commitment"]);
+    }
+
+    #[tokio::test]
+    async fn peers_left_out_of_a_run_are_reported_by_its_searches() {
+        use agent::AgentTools;
+        let (service, _) = fake_service().await;
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .clear_address_lookup()
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let down = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        service.registry().record_failure(down, "request timed out".to_string(), Instant::now());
+        let link = PeerLink { endpoint, targets: vec![down], ignore_stale: false };
+        let request: agent::AgentRequest = serde_json::from_str(r#"{"question": "q"}"#).unwrap();
+        let settings = agent::AgentSettings::resolve(&service.config.agent, &request).unwrap();
+        let tools = agent::LiveTools::new(service.clone(), Some(&link), &settings);
+
+        let found = tools.search("Who directed Sinister?".to_string(), Scope::All).await.unwrap();
+        let peers: Vec<_> = found.peers.iter().map(|p| (p.endpoint_id.as_str(), p.status.as_str())).collect();
+        assert_eq!(peers, vec![(down.to_string().as_str(), "skipped_stale")]);
+        // A search that stays local could not have reached the peer anyway.
+        let found = tools.search("Who directed Sinister?".to_string(), Scope::Local).await.unwrap();
+        assert!(found.peers.is_empty());
     }
 
     #[tokio::test]

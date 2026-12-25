@@ -473,9 +473,10 @@ impl AgentConfig {
         // The answer step keeps step_timeout_secs of the deadline for itself,
         // so a shorter deadline leaves the plan step less than one step's
         // time, and none at all when the two are close (it is then skipped).
-        if self.deadline_secs < self.step_timeout_secs.saturating_mul(2) {
+        // The 5 s on top are for the searches between the two steps.
+        if self.deadline_secs < self.step_timeout_secs.saturating_mul(2).saturating_add(5) {
             return Err(format!(
-                "rag.agent.deadline_secs ({}) must be at least 2 x rag.agent.step_timeout_secs ({}): \
+                "rag.agent.deadline_secs ({}) must be at least 2 x rag.agent.step_timeout_secs ({}) + 5: \
                  the answer step keeps step_timeout_secs back, so a shorter deadline cuts short \
                  or skips the plan step",
                 self.deadline_secs, self.step_timeout_secs
@@ -649,14 +650,14 @@ mod tests {
 
     #[test]
     fn the_agent_deadline_must_hold_two_step_timeouts() {
-        // The defaults (300 s and 120 s) and exactly twice are fine.
+        // The defaults (300 s and 120 s) and exactly twice plus 5 s are fine.
         assert!(AgentConfig::default().validate("ollama").is_ok());
-        assert!(agent(240, 120).validate("ollama").is_ok());
-        assert!(agent(10, 5).validate("ollama").is_ok());
+        assert!(agent(245, 120).validate("ollama").is_ok());
+        assert!(agent(15, 5).validate("ollama").is_ok());
 
         // One second short, or a deadline equal to one step, is refused
         // with a message that names both keys.
-        for (deadline, step) in [(239, 120), (120, 120), (9, 5)] {
+        for (deadline, step) in [(244, 120), (120, 120), (10, 5)] {
             let error = agent(deadline, step).validate("ollama").unwrap_err().to_string();
             assert!(
                 error.contains("rag.agent.deadline_secs") && error.contains("2 x rag.agent.step_timeout_secs"),
@@ -691,7 +692,7 @@ mod tests {
         // The largest allowed values still pass.
         let largest = AgentConfig {
             step_timeout_secs: 3600,
-            deadline_secs: 7200,
+            deadline_secs: 7205,
             answer_tokens: 8192,
             max_query_chars: 10_000,
             passage_chars: 100_000,

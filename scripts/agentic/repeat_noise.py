@@ -14,7 +14,7 @@ what this script reports. Standard library only.
 
 import argparse
 
-from agentic_common import load_questions, read_jsonl
+from agentic_common import compared_options, load_questions, read_jsonl
 from score import answer_text, answer_values, given_passages, has_response, retrieval_values
 
 
@@ -30,8 +30,9 @@ def compare(first, second, questions):
     for i in ids:
         a, b, question = first[i], second[i], questions[i]
         out["answer text"] += answer_text(a) != answer_text(b)
-        out["right/wrong"] += (answer_values(a, question["answer"])["correct"]
-                               != answer_values(b, question["answer"])["correct"])
+        options = compared_options(question)
+        out["right/wrong"] += (answer_values(a, question["answer"], options)["correct"]
+                               != answer_values(b, question["answer"], options)["correct"])
         out["passages"] += set(given_passages(a) or []) != set(given_passages(b) or [])
         if given_passages(a) is not None:
             out["both gold @8"] += (retrieval_values(a, question["gold_ids"])["both@8"]

@@ -132,6 +132,10 @@ pub struct StepCommon {
     pub prompt_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// The model read far fewer tokens than it was sent, so Ollama probably
+    /// cut the prompt to fit the model's context.
+    #[serde(default)]
+    pub prompt_cut: bool,
 }
 
 /// Reply of `POST /agent/plan`. An older sidecar sent a `reasoning` field

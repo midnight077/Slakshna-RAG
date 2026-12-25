@@ -212,11 +212,23 @@ def refused(error):
 # ---------------------------------------------------------------- passes
 
 def done_ids(path, retry_errors):
-    """Ids already saved in `path` (the last line per id counts); with retry_errors, failed ones are not done."""
+    """Ids already saved in `path` (the last line per id counts).
+
+    With retry_errors, failed ones are not done: requests that failed, and
+    responses whose answer step failed (the node still returns the evidence).
+    """
     if not os.path.exists(path):
         return set()
     latest = {row["id"]: row for row in read_jsonl(path)}
-    return {qid for qid, row in latest.items() if "response" in row or not retry_errors}
+    if not retry_errors:
+        return set(latest)
+    return {qid for qid, row in latest.items() if "response" in row and not answer_step_failed(row["response"])}
+
+
+def answer_step_failed(response):
+    """An agent response flagged `answer_failed`, or a sidecar reply (oracle) that was not usable."""
+    response = response or {}
+    return "answer_failed" in (response.get("flags") or []) or response.get("ok") is False
 
 
 def format_secs(seconds):

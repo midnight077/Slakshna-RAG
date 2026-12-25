@@ -36,8 +36,9 @@ use tracing::{info, warn};
 /// Smallest timeout worth giving a plan or reflect step; below it the step
 /// is skipped.
 const MIN_STEP: Duration = Duration::from_secs(5);
-/// Longest question accepted; the sidecar's limit for its agent routes.
-const MAX_QUESTION_CHARS: usize = 10_000;
+/// Longest question accepted, the same as the sidecar's limit: the prompts
+/// state the question twice, and a small model's context is soon full.
+const MAX_QUESTION_CHARS: usize = 2_000;
 /// Longest model reply or error text kept in the trace, in characters.
 const TRACE_CHARS: usize = 2000;
 /// Peer statuses that mean the peer was not asked at all.
@@ -54,6 +55,7 @@ pub const FLAG_REJECTED_CITATIONS: &str = "rejected_citations";
 pub const FLAG_MARKER_UNLISTED: &str = "explanation_marker_unlisted";
 pub const FLAG_UNCITED_ANSWER: &str = "uncited_answer";
 pub const FLAG_DEADLINE: &str = "deadline";
+pub const FLAG_PROMPT_CUT: &str = "prompt_may_be_cut";
 pub const FLAG_FOLLOWUP_KEPT_LOCAL: &str = "followup_kept_local";
 pub const FLAG_FOLLOWUP_SKIPPED: &str = "followup_skipped";
 pub const FLAG_DROPPED_REFUSED_PEER: &str = "dropped_refused_peer";
@@ -478,6 +480,9 @@ pub struct SearchTrace {
     pub peers_asked: usize,
     pub peers_ok: usize,
     pub peers_skipped: usize,
+    /// True when the search failed after it may have contacted peers: the
+    /// peer and byte counts here (and in `usage`) then miss that traffic.
+    pub peers_unknown: bool,
     pub bytes_sent: u64,
     pub bytes_received: u64,
     /// The reranker that ordered the chunks, or none (similarity order).
@@ -752,8 +757,11 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
             .collect()
     }
 
-    /// Count a step's tokens.
+    /// Count a step's tokens, and pass on a warning that its prompt was cut.
     fn add_tokens(&mut self, common: &StepCommon) {
+        if common.prompt_cut {
+            self.flag(FLAG_PROMPT_CUT);
+        }
         self.usage.prompt_tokens += common.prompt_tokens;
         self.usage.output_tokens += common.output_tokens;
     }
@@ -833,11 +841,9 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
         let tools = self.tools;
         // Every search but the question's own must end before the time kept
         // for the answer begins; the question's search runs like a plain
-        // `/rag/query` would.
-        let search_limit = self
-            .time_left()
-            .saturating_sub(self.answer_reserve())
-            .max(MIN_STEP);
+        // `/rag/query` would. This is one moment for the whole round, so
+        // searches waiting for their turn do not each get the full time.
+        let round_end = started + self.time_left().saturating_sub(self.answer_reserve());
         let runnable: Vec<(String, Scope, bool)> = jobs
             .iter()
             .filter(|job| !job.skip)
@@ -848,9 +854,14 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
             .map(move |(query, scope, limited)| async move {
                 let started = Instant::now();
                 let found = if limited {
-                    match tokio::time::timeout(search_limit, tools.search(query, scope)).await {
-                        Ok(found) => found,
-                        Err(_) => Err("search stopped at the run's deadline".into()),
+                    let left = round_end.saturating_duration_since(started);
+                    if left.is_zero() {
+                        Err("search not started: the run's deadline was reached".into())
+                    } else {
+                        match tokio::time::timeout(left, tools.search(query, scope)).await {
+                            Ok(found) => found,
+                            Err(_) => Err("search stopped at the run's deadline".into()),
+                        }
                     }
                 } else {
                     tools.search(query, scope).await
@@ -876,6 +887,7 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
                 peers_asked: 0,
                 peers_ok: 0,
                 peers_skipped: 0,
+                peers_unknown: false,
                 bytes_sent: 0,
                 bytes_received: 0,
                 reranker: None,
@@ -893,6 +905,9 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
                     Err(error) => {
                         trace.status = SearchStatus::Failed;
                         trace.error = Some(error.to_string());
+                        // The query may have reached peers before the search
+                        // failed, so this must not read as "nobody was asked".
+                        trace.peers_unknown = job.scope != Scope::Local;
                         self.usage.search_failures += 1;
                         // A failed question search fails the whole run instead.
                         if job.origin != Origin::Question {
@@ -1056,6 +1071,7 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
                 trace.status = StepStatus::Invalid;
                 trace.error = reply.common.error;
                 trace.raw = Some(cut_chars(reply.common.raw, TRACE_CHARS));
+                (trace.shown, trace.pool) = shown_chunks(&reply.shown, pool);
                 self.flag(FLAG_REFLECT_FAILED);
                 Reflection::Failed
             }
@@ -1065,13 +1081,7 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
                 trace.found = reply.found.unwrap_or_default();
                 trace.sufficient = Some(reply.sufficient);
                 trace.missing = reply.missing;
-                let shown = shown_numbers(&reply.shown, pool.len());
-                trace.shown = shown.len();
-                trace.pool = pool
-                    .iter()
-                    .filter(|p| shown.contains(&p.n))
-                    .map(|p| p.passage.chunk.chunk_id.clone())
-                    .collect();
+                (trace.shown, trace.pool) = shown_chunks(&reply.shown, pool);
                 if reply.sufficient {
                     Reflection::Sufficient
                 } else {
@@ -1128,18 +1138,24 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
     }
 
     /// The searches for a round of follow-ups, each with its scope.
-    fn followup_jobs(&mut self, queries: Vec<String>, pool: &[Numbered], round: usize) -> Vec<Job> {
-        let local_texts: Vec<&str> = pool
-            .iter()
-            .filter(|p| is_local(&p.passage.chunk))
-            .map(|p| p.passage.chunk.text.as_str())
+    fn followup_jobs(&mut self, queries: Vec<String>, round: usize) -> Vec<Job> {
+        // Compare with every passage found in the run, not only the current
+        // pool: text from a passage that has left the pool can still reach
+        // the model through the list of queries already searched. Text that a
+        // peer returned is no secret to peers, even if this node holds it too.
+        let found = || self.searches.iter().flat_map(|search| &search.chunks);
+        let local_texts: Vec<&str> = found()
+            .filter(|chunk| is_local(chunk))
+            .map(|chunk| chunk.text.as_str())
             .collect();
         let mut public_texts: Vec<&str> = vec![self.question];
         public_texts.extend(
-            pool.iter()
-                .filter(|p| !is_local(&p.passage.chunk))
-                .map(|p| p.passage.chunk.text.as_str()),
+            found()
+                .filter(|chunk| !is_local(chunk))
+                .map(|chunk| chunk.text.as_str()),
         );
+        let mut skipped = false;
+        let mut kept_local = false;
         let scope = self.settings.scope;
         let mut jobs = Vec::with_capacity(queries.len());
         for query in queries {
@@ -1149,13 +1165,19 @@ impl<'a, T: AgentTools + Sync> Run<'a, T> {
                 job.scope_reason = Some(reason);
                 if scope == Scope::Peers {
                     job.skip = true;
-                    self.flag(FLAG_FOLLOWUP_SKIPPED);
+                    skipped = true;
                 } else {
                     job.scope = Scope::Local;
-                    self.flag(FLAG_FOLLOWUP_KEPT_LOCAL);
+                    kept_local = true;
                 }
             }
             jobs.push(job);
+        }
+        if skipped {
+            self.flag(FLAG_FOLLOWUP_SKIPPED);
+        }
+        if kept_local {
+            self.flag(FLAG_FOLLOWUP_KEPT_LOCAL);
         }
         jobs
     }
@@ -1274,6 +1296,17 @@ fn shown_numbers(shown: &[usize], pool_size: usize) -> HashSet<usize> {
         .collect()
 }
 
+/// How many passages of the pool a step was shown, and their chunk ids.
+fn shown_chunks(shown: &[usize], pool: &[Numbered]) -> (usize, Vec<String>) {
+    let shown = shown_numbers(shown, pool.len());
+    let ids = pool
+        .iter()
+        .filter(|p| shown.contains(&p.n))
+        .map(|p| p.passage.chunk.chunk_id.clone())
+        .collect();
+    (shown.len(), ids)
+}
+
 fn push_once(list: &mut Vec<String>, item: &str) {
     if !list.iter().any(|existing| existing == item) {
         list.push(item.to_string());
@@ -1381,8 +1414,9 @@ pub async fn run_agent<T: AgentTools + Sync>(
             break StopReason::MaxRounds;
         }
         let reflection = run.reflect_step(round, &pool, timeout).await;
-        // A new round starts only if more than the answer's reserve is left.
-        if run.time_left() <= run.answer_reserve() {
+        // A new round starts only if at least MIN_STEP is left on top of the
+        // answer's reserve; its searches must end before that reserve begins.
+        if run.step_timeout_now().is_none() {
             run.flag(FLAG_DEADLINE);
             break StopReason::Deadline;
         }
@@ -1392,9 +1426,14 @@ pub async fn run_agent<T: AgentTools + Sync>(
             Reflection::Next(next) if next.is_empty() => break StopReason::NoNewQueries,
             Reflection::Next(next) => next,
         };
+        let jobs = run.followup_jobs(next, round + 1);
+        let nothing_to_run = jobs.iter().all(|job| job.skip);
+        run.run_round(jobs).await; // records the skipped ones too
+        if nothing_to_run {
+            // The passages are unchanged, so reflecting again is pointless.
+            break StopReason::NoNewQueries;
+        }
         round += 1;
-        let jobs = run.followup_jobs(next, &pool, round);
-        run.run_round(jobs).await;
     };
 
     // Peers caught equivocating during the run lose their passages; the pool
@@ -1657,6 +1696,8 @@ mod tests {
         flags: HashMap<String, Vec<String>>,
         failing: HashSet<String>,
         refused: HashSet<String>,
+        /// Queries whose search never ends.
+        hanging: HashSet<String>,
         plans: Mutex<VecDeque<Result<PlanReply, AgentStepError>>>,
         reflections: Mutex<VecDeque<Result<ReflectReply, AgentStepError>>>,
         answers: Mutex<VecDeque<Result<AnswerReply, AgentStepError>>>,
@@ -1730,7 +1771,13 @@ mod tests {
                     ..Default::default()
                 })
             };
-            std::future::ready(result)
+            let hangs = self.hanging.contains(&query);
+            async move {
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                result
+            }
         }
 
         fn plan(
@@ -1815,6 +1862,7 @@ mod tests {
             raw: "garbled".to_string(),
             prompt_tokens: 100,
             output_tokens: 10,
+            prompt_cut: true,
         }
     }
 
@@ -2156,6 +2204,136 @@ mod tests {
             ]
         );
         assert_eq!(tools.searches().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_search_that_hangs_cannot_use_up_the_answers_time() {
+        let mut tools = FakeTools::default().found(QUESTION, vec![local("a", FILM)]);
+        tools.hanging.insert("Sinister director".to_string());
+        // 50 ms are left on top of the time kept for the answer.
+        let settings = AgentSettings {
+            deadline: Duration::from_millis(120_050),
+            ..settings()
+        };
+        let mut run = Run::new(&tools, &settings, QUESTION);
+        let started = Instant::now();
+        run.run_round(vec![
+            Job::new(QUESTION.to_string(), Origin::Question, 1, Scope::All),
+            Job::new("Sinister director".to_string(), Origin::Plan, 1, Scope::All),
+        ])
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(run.searches[0].trace.status, SearchStatus::Ok);
+        assert_eq!(run.searches[1].trace.status, SearchStatus::Failed);
+        assert!(run.searches[1]
+            .trace
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("deadline"));
+        assert_eq!((run.usage.searches, run.usage.search_failures), (2, 1));
+        assert!(run.flags.iter().any(|f| f == FLAG_SEARCH_FAILED));
+        // It may have reached peers before it was stopped.
+        assert!(run.searches[1].trace.peers_unknown);
+        assert!(!run.searches[0].trace.peers_unknown);
+    }
+
+    #[tokio::test]
+    async fn searches_waiting_for_their_turn_share_one_deadline() {
+        let mut tools = FakeTools::default();
+        let queries = ["one", "two", "three", "four"];
+        tools.hanging.extend(queries.iter().map(|q| q.to_string()));
+        let settings = AgentSettings {
+            deadline: Duration::from_millis(120_100),
+            search_concurrency: 1,
+            ..settings()
+        };
+        let mut run = Run::new(&tools, &settings, QUESTION);
+        let started = Instant::now();
+        let jobs = queries.map(|q| Job::new(q.to_string(), Origin::Followup, 2, Scope::Local));
+        run.run_round(jobs.into()).await;
+        // One limit for the round, not one per search in the queue.
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert_eq!(run.usage.search_failures, 4);
+        // Searches whose turn came too late were never sent.
+        assert_eq!(tools.searches().len(), 1);
+        assert!(!run.searches[0].trace.peers_unknown); // local searches ask nobody
+    }
+
+    #[tokio::test]
+    async fn private_text_stays_local_after_its_passage_left_the_pool() {
+        const PRIVATE: &str = "Acme quietly agreed to buy Globex for two billion dollars in March.";
+        // The pool holds two passages, so the follow-up's result replaces the
+        // private one; its words are still in the list of searched queries.
+        let first = "price when Acme quietly agreed to buy Globex";
+        let second = "when Acme quietly agreed to buy Globex shares";
+        let tools = FakeTools::default()
+            .found(
+                QUESTION,
+                vec![peer("b", "key-1", WOOD), local("a", PRIVATE)],
+            )
+            .found(first, vec![peer("c", "key-1", BORN)])
+            .reflect(reflect_ok(false, &[first]))
+            .reflect(reflect_ok(false, &[second]))
+            .answer(answer_ok("unknown", &[], &[1, 2], ""));
+        let settings = AgentSettings {
+            plan: false,
+            answer_k: 2,
+            keep_question: 1,
+            ..settings()
+        };
+        let response = run(&tools, &settings).await;
+        let shown_later: Vec<String> = tools.reflect_calls.lock().unwrap()[1]
+            .passages
+            .iter()
+            .map(|p| p.text.clone())
+            .collect();
+        assert!(!shown_later.iter().any(|text| text == PRIVATE));
+        for search in &response.trace.searches[1..] {
+            assert_eq!(search.scope, Scope::Local, "{}", search.query);
+            assert_eq!(search.scope_reason, Some(ScopeReason::LocalText));
+        }
+        assert_eq!(response.trace.searches.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_round_of_only_skipped_follow_ups_ends_the_loop() {
+        let tools = FakeTools::default()
+            .found(QUESTION, vec![peer("b", "key-1", WOOD)])
+            .reflect(reflect_ok(false, &["Ed Wood birthplace"]))
+            .answer(answer_ok("unknown", &[], &[1], ""));
+        let settings = AgentSettings {
+            plan: false,
+            scope: Scope::Peers,
+            followups_to_peers: FollowupsToPeers::None,
+            ..settings()
+        };
+        let response = run(&tools, &settings).await;
+        assert_eq!(response.stopped, StopReason::NoNewQueries);
+        // No search ran in a second round, and no second reflection was paid for.
+        assert_eq!((response.rounds, tools.reflect_count()), (1, 1));
+        assert_eq!(response.trace.searches[1].status, SearchStatus::Skipped);
+        assert!(has(&response, FLAG_FOLLOWUP_SKIPPED));
+    }
+
+    #[tokio::test]
+    async fn an_unusable_reflection_still_says_what_it_was_shown() {
+        let unusable = ReflectReply {
+            common: bad_common(),
+            shown: vec![1, 2],
+            ..Default::default()
+        };
+        let tools = FakeTools::default()
+            .found(QUESTION, vec![local("a", FILM), local("b", WOOD)])
+            .plan(plan_ok(&[]))
+            .reflect(Ok(unusable))
+            .answer(answer_ok("unknown", &[], &[1, 2], ""));
+        let response = run(&tools, &settings()).await;
+        let reflection = &response.trace.reflections[0];
+        assert_eq!(reflection.status, StepStatus::Invalid);
+        assert!(has(&response, FLAG_PROMPT_CUT)); // the sidecar's warning is passed on
+        assert_eq!(reflection.shown, 2);
+        assert_eq!(reflection.pool, strings(&["a", "b"]));
     }
 
     #[tokio::test]

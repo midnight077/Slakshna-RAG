@@ -45,6 +45,17 @@ MAX_CITATIONS = 3
 # only when at least this many characters are left; less is not worth showing.
 MIN_PASSAGE_FILL = 40
 
+# The question (stated twice in a prompt) and the searched queries may take
+# this many bytes before they start to use up the passages' room.
+FREE_TEXT_BYTES = 1000
+
+# Ollama cuts a prompt that is longer than the model's context without saying
+# so. English prompts here cost about 0.23-0.27 tokens per byte (Hindi or
+# Chinese more), and a cut one reads as about 0.13; below this value the
+# reply is marked `prompt_cut`. Only a mark, never an error: some Ollama
+# versions may leave reused tokens out of the count.
+CUT_TOKENS_PER_BYTE = 0.17
+
 # The answer step's second, free-text try is made only if at least this many
 # seconds are left of the route's time limit (the node skips any step it
 # cannot give 5 seconds, for the same reason: a shorter call cannot finish).
@@ -138,6 +149,7 @@ class _StepCalls:
         self.llm_ms = 0.0
         self.prompt_tokens = 0
         self.output_tokens = 0
+        self.prompt_cut = False
         self.raw = ""
 
     def time_left(self):
@@ -152,8 +164,10 @@ class _StepCalls:
         self.llm_ms += (monotonic() - started) * 1000
         self.prompt_tokens += reply["prompt_tokens"]
         self.output_tokens += reply["output_tokens"]
-        self.raw = reply["text"]
-        return reply["text"]
+        sent = _size(system) + _size(user)
+        self.prompt_cut |= 0 < reply["prompt_tokens"] < sent * CUT_TOKENS_PER_BYTE
+        self.raw = _drop_half_characters(reply["text"])
+        return self.raw
 
     def common_fields(self, ok, error):
         """The fields every route's reply carries, whatever the step."""
@@ -165,6 +179,7 @@ class _StepCalls:
             "raw": self.raw[:RAW_CHARS],
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
+            "prompt_cut": self.prompt_cut,
         }
 
 
@@ -320,10 +335,36 @@ Passages: [1] Lake Varno is a lake in Norway. [2] Lake Tessin is a lake in Swede
 Now reply with one JSON object like {"answer": "...", "citations": [1], "explanation": "... [1]."} for this question, using the passages at the top:"""
 
 
+def _size(text):
+    """Bytes of the text in UTF-8: a closer measure of what it costs a model than characters.
+
+    Plain English is one byte per character; Hindi, Tamil or Chinese are about
+    three, and cost several times as many tokens per character as English.
+    """
+    return len(text.encode("utf-8", "replace"))
+
+
+def _drop_half_characters(text):
+    """Replace halves of a split character (lone surrogates), which cannot be sent as JSON."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _escape(text):
     """Escape the characters that could open or close a tag or an attribute."""
     return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             .replace('"', "&quot;"))
+
+
+def _as_written(text):
+    """Text from the model's reply as its source wrote it: `_escape` undone.
+
+    The model sees "Merck &amp; Co." in a passage and copies it like that. Left
+    alone, the name would be wrong in the answer, and a copied private
+    sentence would no longer look like its source to the node's leak check.
+    """
+    text = _drop_half_characters(text)
+    return (text.replace("&quot;", '"').replace("&gt;", ">").replace("&lt;", "<")
+            .replace("&amp;", "&"))
 
 
 def _neutralise_marks(text):
@@ -336,10 +377,26 @@ def _cut_escaped(text, limit):
     if len(text) <= limit:
         return text
     cut = text[:limit]
+    return _drop_half_escape(cut)
+
+
+def _drop_half_escape(cut):
     amp = cut.rfind("&")
     if amp != -1 and ";" not in cut[amp:]:
         cut = cut[:amp]
     return cut
+
+
+def _cut_to_size(text, room):
+    """Cut escaped text to `room` bytes without leaving half a character or half an entity."""
+    cut = text.encode("utf-8", "replace")[:room].decode("utf-8", "ignore")
+    return _drop_half_escape(cut)
+
+
+def passage_room(context_chars, question, searched=()):
+    """What is left of `context_chars` for passages after a long question or many queries."""
+    other = 2 * _size(question) + sum(_size(query) for query in searched)
+    return max(0, context_chars - max(0, other - FREE_TEXT_BYTES))
 
 
 def format_passages(passages, passage_chars, context_chars):
@@ -349,10 +406,12 @@ def format_passages(passages, passage_chars, context_chars):
     `<passage n="3" from="peer-1">...</passage>`. Its text has runs of white
     space squeezed to one space, "[12]" marks rewritten as "(12)", and `& < > "`
     escaped, so it cannot close the tag. Each passage is cut to `passage_chars`
-    characters; passages are added in order while their text fits in
-    `context_chars` characters (tags are not counted). The passage that
-    overflows is cut to fill the rest if at least 40 characters are left;
-    otherwise no more passages are added. Characters are Unicode characters.
+    Unicode characters; passages are added in order while their text fits in
+    `context_chars` (tags are not counted). That second limit protects the
+    model's context, so it counts UTF-8 bytes: one per English character, about
+    three for scripts such as Hindi or Chinese (see `_size`). The passage that
+    overflows is cut to fill the rest if at least 40 are left; otherwise no
+    more passages are added.
     `shown_numbers` lists the `n` of every passage that made it into the text.
     """
     blocks = []
@@ -362,11 +421,11 @@ def format_passages(passages, passage_chars, context_chars):
         text = _escape(_neutralise_marks(" ".join(str(passage.get("text", "")).split())))
         text = _cut_escaped(text, passage_chars)
         room = context_chars - used
-        if len(text) > room:
+        if _size(text) > room:
             if room < MIN_PASSAGE_FILL:
                 break
-            text = _cut_escaped(text, room)
-        used += len(text)
+            text = _cut_to_size(text, room)
+        used += _size(text)
         number = int(passage["n"])
         label = _escape(" ".join(str(passage.get("label", "")).split()))
         blocks.append(f'<passage n="{number}" from="{label}">{text}</passage>')
@@ -406,7 +465,9 @@ def plan_prompt(question, max_queries):
 
 def reflect_prompt(question, passage_text, searched, max_queries):
     """The user message of the reflect step: passages, question, then the instructions."""
-    task = REFLECT_TASK.format(searched=json.dumps(list(searched), ensure_ascii=False),
+    # Queries can hold text the model copied from a passage: escaped like one,
+    # so they cannot close a tag or act as the chat's own control marks.
+    task = REFLECT_TASK.format(searched=json.dumps([_escape(q) for q in searched], ensure_ascii=False),
                                max_queries=max_queries)
     return evidence_head(question, passage_text) + task + _ask_again(question)
 
@@ -511,7 +572,7 @@ def coerce_string_list(value):
         if isinstance(item, dict):
             item = item.get("query")
         if isinstance(item, str) and item.strip():
-            result.append(item.strip())
+            result.append(_as_written(item.strip()))
     return result
 
 
@@ -584,7 +645,7 @@ def coerce_text(value, limit):
     """Read a free-text field: trimmed text (numbers become text) cut to `limit`; else ""."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         value = str(value)
-    return value.strip()[:limit] if isinstance(value, str) else ""
+    return _as_written(value.strip()[:limit]) if isinstance(value, str) else ""
 
 
 def citation_marks(text):
@@ -654,7 +715,10 @@ def _read_free_text_answer(text):
         return None, "free-text try: empty reply"
     data = parse_json_reply(stripped)
     if data is None:
-        fields = {"answer": stripped[:ANSWER_CHARS], "explanation": stripped[:EXPLANATION_CHARS]}
+        if re.match(r"(?:```(?:json)?\s*)?\{", stripped, re.IGNORECASE):
+            return None, "free-text try: unreadable JSON"  # broken JSON is not an answer
+        fields = {"answer": coerce_text(stripped, ANSWER_CHARS),
+                  "explanation": coerce_text(stripped, EXPLANATION_CHARS)}
     else:
         fields, error = _read_answer(data)
         if fields is None:
@@ -714,7 +778,8 @@ def reflect(llm, question, passages, searched, max_queries, max_query_chars, pas
     safe defaults (`found` "", `sufficient` True, no queries).
     """
     calls = _StepCalls(llm, model, timeout_secs)
-    passage_text, shown = format_passages(passages, passage_chars, context_chars)
+    passage_text, shown = format_passages(passages, passage_chars,
+                                          passage_room(context_chars, question, searched))
     text = calls.complete(SYSTEM, reflect_prompt(question, passage_text, searched, max_queries),
                           reflect_schema(max_queries, max_query_chars), max_tokens)
     fields, error = _read_reflection(parse_json_reply(text))
@@ -729,14 +794,14 @@ def answer(llm, question, passages, passage_chars, context_chars, max_tokens, ti
     First try: JSON that matches `answer_schema` (`mode` "structured"). If
     that reply cannot be used, `max_attempts` is 2 (the node sends 1 when its
     model-call budget has no room for a second call) and at least 5 seconds
-    of `timeout_secs` are left, a second try asks the same prompt without a schema and takes the
-    citations from its "[n]" marks (`mode` "free_text", `attempts` 2); it
-    gets only the time that is left. Returns `answer`, `citations`,
+    of `timeout_secs` are left, a second try asks the same prompt without a
+    schema and takes the citations from its "[n]" marks (`mode` "free_text",
+    `attempts` 2); it gets only the time that is left. Returns `answer`, `citations`,
     `explanation`, `shown`, `mode`, `attempts` and the common fields (see
     `plan`). Raises if Ollama cannot be reached on the first try.
     """
     calls = _StepCalls(llm, model, timeout_secs)
-    passage_text, shown = format_passages(passages, passage_chars, context_chars)
+    passage_text, shown = format_passages(passages, passage_chars, passage_room(context_chars, question))
     user = answer_prompt(question, passage_text)
     text = calls.complete(SYSTEM, user, answer_schema(shown), max_tokens)
     fields, error = _read_answer(parse_json_reply(text))

@@ -202,12 +202,43 @@ def yes_no_decision(answer):
     return None
 
 
-def answer_correct(answer, gold):
-    """The "answer contains" measure: whole-word contains, or the yes/no rule for yes/no gold answers."""
+def first_named(answer, options):
+    """For an answer that names both `options`: the one it names first. None if it does not name both.
+
+    "Which is further east, A or B?" is often answered with a whole sentence,
+    "A is further east than B", which contains the right option even when it
+    is wrong. The option named first is the one such a sentence picks.
+    """
+    text = f" {normalise_answer(answer)} "
+    places = [text.find(f" {normalise_answer(option)} ") for option in options]
+    if len(options) != 2 or -1 in places or places[0] == places[1]:
+        return None
+    return options[0] if places[0] < places[1] else options[1]
+
+
+def compared_options(question):
+    """[gold option, other option] of a comparison question whose answer is one of the two things; else None."""
+    titles = [re.sub(r"\s*\([^()]*\)\s*$", "", t).strip() for t in question.get("gold_titles") or []]
+    if question.get("type") != "comparison" or len(titles) != 2:
+        return None
+    gold = question["answer"]
+    matching = [t for t in titles if contains_answer(gold, t) or contains_answer(t, gold)]
+    if len(matching) != 1:
+        return None
+    return [gold, next(t for t in titles if t != matching[0])]
+
+
+def answer_correct(answer, gold, options=None):
+    """The "answer contains" measure: whole-word contains, or the yes/no rule for yes/no gold answers.
+
+    `options` (see `compared_options`) are the gold and the other option of an
+    "A or B?" question: an answer naming both is judged by the one named first.
+    """
     gold_n = normalise_answer(gold)
     if gold_n in ("yes", "no"):
         return yes_no_decision(answer) == gold_n
-    return contains_answer(answer, gold)
+    named = first_named(answer, options) if options else None
+    return named == options[0] if named else contains_answer(answer, gold)
 
 
 def answer_type(gold):

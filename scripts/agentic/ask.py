@@ -160,8 +160,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--api", default="http://127.0.0.1:18545", help="the node's API (default: node 0 of rag_make_configs)")
     p.add_argument("--question", required=True)
-    p.add_argument("--plan", action=argparse.BooleanOptionalAction, default=None,
-                   help="--no-plan: round 1 searches only the question (default: the node's setting)")
+    p.add_argument("--plan", dest="plan", action="store_const", const=True, default=None,
+                   help="split the question into searches first (default: the node's setting)")
+    p.add_argument("--no-plan", dest="plan", action="store_const", const=False,
+                   help="round 1 searches only the question")
     p.add_argument("--max-rounds", type=int, help="search rounds, round 1 included (can only lower the node's)")
     p.add_argument("--retrieval", choices=["two_round", "flat", "directory"])
     p.add_argument("--scope", choices=["all", "local", "peers"])

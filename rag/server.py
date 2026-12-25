@@ -61,6 +61,11 @@ class SearchClustersRequest(BaseModel):
     per_cluster: int = Field(default=3, ge=0)
 
 
+# The agent's prompts state the question twice, and a small model's context is
+# soon full. The node refuses longer questions with the same limit.
+MAX_QUESTION_CHARS = 2_000
+
+
 class AgentPassage(BaseModel):
     """One numbered passage shown to the agent's model; `label` says where it came from."""
     # An unknown field means the node and this sidecar disagree on a name;
@@ -86,14 +91,14 @@ class AgentStepRequest(BaseModel):
 
 class AgentPlanRequest(AgentStepRequest):
     """Body of `POST /agent/plan`."""
-    question: str = Field(min_length=1, max_length=10_000)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     max_queries: int = Field(default=3, ge=0, le=10)
     max_query_chars: int = Field(default=300, ge=20, le=10_000)
 
 
 class AgentReflectRequest(AgentStepRequest):
     """Body of `POST /agent/reflect`."""
-    question: str = Field(min_length=1, max_length=10_000)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     passages: List[AgentPassage] = Field(max_length=200)
     searched: List[str] = Field(default_factory=list, max_length=1000)
     max_queries: int = Field(default=2, ge=0, le=10)
@@ -104,7 +109,7 @@ class AgentReflectRequest(AgentStepRequest):
 
 class AgentAnswerRequest(AgentStepRequest):
     """Body of `POST /agent/answer`."""
-    question: str = Field(min_length=1, max_length=10_000)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     passages: List[AgentPassage] = Field(max_length=200)
     passage_chars: int = Field(default=1000, ge=100, le=100_000)
     context_chars: int = Field(default=6000, ge=100, le=1_000_000)

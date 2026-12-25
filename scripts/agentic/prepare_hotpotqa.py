@@ -160,8 +160,13 @@ def load_or_fetch(raw_dir, refetch=False):
 # ---------------------------------------------------------------- paragraphs
 
 def paragraph_text(sentences):
-    """Join a paragraph's sentences. HotpotQA sentences keep their own leading spaces, so no separator."""
-    return "".join(sentences).strip()
+    """Join a paragraph's sentences. HotpotQA sentences keep their own leading spaces, so no separator.
+
+    White space is squeezed to single spaces: some copies of a paragraph
+    differ only in a non-breaking space, and would otherwise count as two
+    paragraphs and could end up on both nodes.
+    """
+    return " ".join("".join(sentences).split())
 
 
 def paragraph_content(title, text):
@@ -260,6 +265,10 @@ def find_hop2(question, answer, titles, texts):
 
     The hop-2 paragraph is about the middle entity, which the other gold
     paragraph names. Rules, in order, until exactly one paragraph qualifies:
+    "answer_not_named" (only its text holds the answer, and the question does
+    not name it, so a search has to find it first: "What summit is in the
+    county whose seat is Helena?" ends at the summit's paragraph, although
+    that paragraph names the county),
     "title_in_text" (its title appears in the other's text),
     "base_title_in_text" (the same without a "(...)" ending),
     "answer_in_text" (the answer is in its text: the last hop holds the answer),
@@ -268,14 +277,18 @@ def find_hop2(question, answer, titles, texts):
     supporting facts), so the choice is always the same.
     """
     (a, b), (text_a, text_b) = titles, texts
+    answer_in = [mentions(answer, text_a), mentions(answer, text_b)]
+    if answer_in[0] != answer_in[1]:
+        last = 0 if answer_in[0] else 1
+        if not mentions(base_title(titles[last]), question):
+            return last, "answer_not_named"
     for rule, (name_a, name_b) in (("title_in_text", (a, b)),
                                    ("base_title_in_text", (base_title(a), base_title(b)))):
         a_in_b, b_in_a = mentions(name_a, text_b), mentions(name_b, text_a)
         if a_in_b != b_in_a:
             return (0 if a_in_b else 1), rule
-    in_a, in_b = mentions(answer, text_a), mentions(answer, text_b)
-    if in_a != in_b:
-        return (0 if in_a else 1), "answer_in_text"
+    if answer_in[0] != answer_in[1]:
+        return (0 if answer_in[0] else 1), "answer_in_text"
     a_in_q, b_in_q = mentions(base_title(a), question), mentions(base_title(b), question)
     if a_in_q != b_in_q:
         return (1 if a_in_q else 0), "not_in_question"

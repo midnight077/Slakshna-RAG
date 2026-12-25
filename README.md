@@ -256,7 +256,7 @@ It needs `[rag.agent] enabled = true` and `generator = "ollama"`. The response h
 
 Optional request fields: `scope`, `retrieval`, `rerank`, `top_k` as in section 6.2; `per_query_k`, `answer_k`, `max_rounds` (these can only lower the node's settings); `"plan": false` to skip the plan; `"answer": false` to get the evidence only.
 
-Expect several LLM calls per question: tens of seconds with `qwen2.5:1.5b` on a CPU. A second request while one runs gets `429 agent_busy`.
+Questions can be up to 2,000 characters long. Expect several LLM calls per question: tens of seconds with `qwen2.5:1.5b` on a CPU. A second request while one runs gets `429 agent_busy`.
 
 `scripts/agentic/` tests the loop against `/rag/query` on [HotpotQA](https://hotpotqa.github.io), with the two paragraphs each question needs placed on different nodes: `prepare_hotpotqa.py` builds the corpus, `run_eval.py` asks the questions, `score.py` prints the comparison. Each script's `--help` has an example.
 
@@ -297,9 +297,9 @@ The agent (section 6.7) has its own table, `[rag.agent]`. It must come **after t
 | `enabled` | `false` | Serve `POST /rag/agent` |
 | `model` | `""` (= `generator_model`) | Ollama model for the agent's steps |
 | `max_rounds`, `max_searches`, `max_llm_calls` | `3`, `8`, `6` | Budgets of one run |
-| `deadline_secs`, `step_timeout_secs` | `300`, `120` | Time limit of a run and of each LLM step; the first must be at least twice the second |
+| `deadline_secs`, `step_timeout_secs` | `300`, `120` | Time limit of a run and of each LLM step; the first must be at least twice the second plus 5 |
 | `answer_k`, `keep_question`, `keep_per_query` | `8`, `4`, `1` | Passages shown to the LLM; places kept for the question's own search; places kept for each other search |
-| `passage_chars`, `context_chars` | `1000`, `6000` | Characters per passage / per prompt. Ollama silently cuts a prompt longer than the model's context (often 4,096 tokens), so raise these with care |
+| `passage_chars`, `context_chars` | `1000`, `6000` | Characters per passage / bytes of passages per prompt (the same thing for English). Ollama silently cuts a prompt longer than the model's context (often 4,096 tokens), so raise these with care; a run flagged `prompt_may_be_cut` probably lost part of a prompt |
 | `followups_to_peers` | `"filtered"` | Where queries written from the evidence may go: `"filtered"`, `"all"` or `"none"` (section 13) |
 
 ## 8. HTTP API
@@ -427,7 +427,7 @@ The proofs bind a peer to **what it committed**, not to whether that content is 
 - **First contact.** The first root seen from a peer is accepted as is, and the peer registry is kept in memory, so it is lost on restart.
 - **Privacy.** Peers see the raw question. Centroids reveal a node's topics, which is why `directory` is off by default. Chunks travel as plain text inside the encrypted QUIC connection.
 - **Flags are recorded, not acted on.** Apart from equivocation, a flagged peer is still asked next time; turning flags into trust scores is future work.
-- **The agent's follow-up queries.** They are written from the evidence, which can include this node's own documents, and go to peers. `followups_to_peers = "filtered"` keeps back a query that is long or repeats six words in a row from a local passage. Short queries, such as a name found in a local passage, still go out; use `"none"` to keep every follow-up local.
+- **The agent's follow-up queries.** They are written from the evidence, which can include this node's own documents, and go to peers. `followups_to_peers = "filtered"` keeps back a query that is long or repeats six words in a row from a local passage found during the run. Short queries, such as a name found in a local passage, still go out; use `"none"` to keep every follow-up local.
 - **Prompt injection.** The agent marks passages as untrusted and escapes them, but a small model can still obey instructions planted in a document that a peer committed to. The damage is limited to a wrong answer and wasted searches.
 - **Membership.** A node queries the peers it knows (gossip neighbours plus remembered and listed peers). Very large federations will need a proper membership mechanism.
 
